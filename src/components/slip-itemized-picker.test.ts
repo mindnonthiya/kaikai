@@ -13,6 +13,14 @@ const samplePerUnit = [
     unitsPerPurchaseUnit: 25.6,
     unitPrice: "115.00",
   },
+  {
+    id: "ing-nutella",
+    name: "นูเทลล่า",
+    purchaseUnit: "กก.",
+    baseUnit: "กรัม",
+    unitsPerPurchaseUnit: 1000,
+    unitPrice: "",
+  },
 ];
 
 const samplePooled = [
@@ -91,6 +99,40 @@ describe("SlipItemizedPicker calculations", () => {
         packs: 1,
         packPriceSatang: 6500,
         perPackQuantity: 25,
+      },
+    ]);
+  });
+
+  it("divides bulk total price automatically (e.g. 5 kg Nutella for 1,450 THB total and 7.3 kg chicken for 510 THB total)", () => {
+    const state = createInitialItemizedState(samplePerUnit, samplePackaging);
+    state.perUnitQty["ing-nutella"] = "5";
+    state.perUnitTotal = {
+      "ing-nutella": "1450",
+      "ing-chicken": "510",
+    };
+    state.perUnitQty["ing-chicken"] = "7.3";
+
+    const summary = computeItemizedSummary(
+      state,
+      samplePerUnit,
+      samplePooled,
+      samplePackaging
+    );
+
+    // 1450 + 510 = 1960 THB = 196000 satang (exact bill match with zero rounding error)
+    expect(summary.totalSatang).toBe(196000);
+    expect(summary.perUnitItems).toEqual([
+      {
+        ingredientId: "ing-chicken",
+        quantity: 7.3,
+        unitPriceSatang: Math.round(51000 / 7.3),
+        totalPriceSatang: 51000,
+      },
+      {
+        ingredientId: "ing-nutella",
+        quantity: 5,
+        unitPriceSatang: 29000,
+        totalPriceSatang: 145000,
       },
     ]);
   });

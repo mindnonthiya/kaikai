@@ -5,6 +5,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type { ActionState } from "@/lib/action-state";
 import { readCostRows } from "@/lib/cost-rows";
 import { learnedYield, weightedPricePerUnit, yieldWindow } from "@/lib/analytics";
+import { isPhysicalUnitConversion, resolveEffectiveRecipeYield } from "@/lib/inventory-math";
 import { MENU_YIELDS_SETTINGS_KEY, PACKAGING_DEFAULTS_SETTINGS_KEY, invalidateQueryCache } from "@/lib/data/queries";
 import { INGREDIENT_COSTING_LABELS, type ExpenseKind, type IngredientCosting, type PaymentMethod } from "@/lib/data/types";
 import { menusUsing, recalculateMenuCosts } from "@/lib/menu-cost";
@@ -40,7 +41,10 @@ function revalidateCosts() {
   invalidateQueryCache("recipes");
   invalidateQueryCache("menus");
   invalidateQueryCache("pooled_rate");
+  invalidateQueryCache("stock_balances");
   revalidatePath("/ingredients");
+  revalidatePath("/inventory");
+  revalidatePath("/transfers");
   revalidatePath("/menus");
   revalidatePath("/sales");
   revalidatePath("/sales/new");
@@ -50,6 +54,100 @@ function revalidateCosts() {
   revalidatePath("/dashboard");
   revalidatePath("/settings");
   revalidatePath("/bank-check");
+}
+
+/**
+ * Checks whether a location has opted into per-location stock tracking.
+ * Always returns false if the `locations` table does not exist yet or tracking is OFF.
+ */
+async function isLocationStockTrackingEnabled(
+  supabase: SupabaseClient,
+  ownerId: string,
+  shopId: string,
+): Promise<boolean> {
+  try {
+    const { data, error } = await supabase
+      .from("locations")
+      .select("stock_tracking_enabled")
+      .eq("owner_id", ownerId)
+      .eq("shop_id", shopId)
+      .maybeSingle();
+    if (error || !data) return false;
+    return Boolean((data as Row).stock_tracking_enabled);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Records a `purchase_in` stock movement at the purchasing location via RPC (safe no-op if
+ * stock tracking is disabled or migration 202611200005 is not yet installed).
+ */
+async function tryRecordPurchaseStockIn(
+  supabase: SupabaseClient,
+  payload: {
+    locationShopId: string;
+    ingredientId?: string | null;
+    packagingItemId?: string | null;
+    quantityBase: number;
+    totalCostSatang: number;
+    purchaseId?: string | null;
+    occurredAt: string;
+  },
+) {
+  if (typeof (supabase as unknown as { rpc?: unknown }).rpc !== "function") return;
+  if (!Number.isFinite(payload.quantityBase) || payload.quantityBase <= 0) return;
+  try {
+    await supabase.rpc("record_purchase_stock_in", {
+      payload: {
+        location_shop_id: payload.locationShopId,
+        ingredient_id: payload.ingredientId ?? null,
+        packaging_item_id: payload.packagingItemId ?? null,
+        quantity_base: Math.round(payload.quantityBase * 10_000) / 10_000,
+        total_cost_satang: Math.max(0, Math.round(payload.totalCostSatang)),
+        purchase_id: payload.purchaseId ?? null,
+        occurred_at: payload.occurredAt,
+      },
+    });
+  } catch {
+    // Ignore gracefully when migration is not yet applied or test double lacks RPC
+  }
+}
+
+/**
+ * Guards against partial data loss on delete: `stock_movements`, `stock_transfer_items`, and
+ * `stock_count_items` enforce `ON DELETE RESTRICT` to preserve audit history. Check BEFORE
+ * deleting any recipes, purchases, or expenses so a referenced item fails cleanly upfront.
+ */
+async function assertNoStockHistory(
+  supabase: SupabaseClient,
+  itemType: "ingredient" | "packaging",
+  itemId: string,
+) {
+  const col = itemType === "ingredient" ? "ingredient_id" : "packaging_item_id";
+  for (const table of ["stock_movements", "stock_transfer_items", "stock_count_items"] as const) {
+    try {
+      const { data, error } = await supabase
+        .from(table)
+        .select("id")
+        .eq(col, itemId)
+        .limit(1);
+      if (error) {
+        // Ignore if migration tables are not installed yet
+        if (error.code === "42P01" || error.code === "PGRST205" || String(error.message ?? "").includes("does not exist")) {
+          continue;
+        }
+        continue;
+      }
+      if (Array.isArray(data) && data.length > 0) {
+        throw new InputError(
+          "รายการนี้มีประวัติสต็อกหรือใบโอนสินค้าอยู่ จึงไม่สามารถลบถาวรได้เพื่อรักษาประวัติย้อนหลัง — แนะนำให้กดปุ่มซ่อน/ปิดใช้งานแทน",
+        );
+      }
+    } catch (err) {
+      if (err instanceof InputError) throw err;
+    }
+  }
 }
 
 function yieldAutoField(form: FormData) {
@@ -197,28 +295,51 @@ export async function updateIngredient(form: FormData): Promise<ActionState> {
     const targetCatalogShopId = current.name ? oldDecoded.shopId : inventoryShopId;
     const cleanOldName = oldDecoded.text;
     const now = new Date().toISOString();
-    let update: Row = { name: encodeShopText(name, targetCatalogShopId), updated_at: now };
-    if (current.costing !== "pooled") {
-      const units = quantity(form, "units_per_purchase_unit", "จำนวนต่อหน่วยที่ซื้อ")!;
+    const rawCosting = String(form.get("costing") ?? "").trim();
+    const effectiveCosting: IngredientCosting =
+      rawCosting === "pooled" || rawCosting === "per_unit"
+        ? rawCosting
+        : (String(current.costing ?? "per_unit") as IngredientCosting);
+
+    let update: Row = {
+      name: encodeShopText(name, targetCatalogShopId),
+      costing: effectiveCosting,
+      category: INGREDIENT_COSTING_LABELS[effectiveCosting],
+      updated_at: now,
+    };
+    if (effectiveCosting !== "pooled") {
+      const units = quantity(form, "units_per_purchase_unit", "จำนวนต่อหน่วยที่ซื้อ") ?? (Number(current.units_per_purchase_unit) || 1000);
       const rawPurchaseUnit = optionalText(form, "purchase_unit", "หน่วยที่ซื้อ", 30);
       const rawBaseUnit = optionalText(form, "base_unit", "หน่วยที่ใช้ในสูตร", 30);
       const effectivePurchaseUnit = rawPurchaseUnit || String(current.purchase_unit ?? "กก.");
       const rawPriceInput = String(form.get("price_per_purchase_unit") ?? "").trim();
+      const bulkQty = amountOrZero(form, "bulk_buy_qty", "จำนวนที่ซื้อมาคำนวณ");
+      const bulkTotal = money(form, "bulk_total_price", "ราคารวมที่ซื้อมาคำนวณ");
       const pricePerPurchaseUnit =
-        rawPriceInput !== ""
-          ? money(form, "price_per_purchase_unit", `ราคาต่อ${effectivePurchaseUnit}`)
-          : Number(current.price_per_purchase_unit_satang);
+        bulkQty > 0 && bulkTotal > 0
+          ? Math.round(bulkTotal / bulkQty)
+          : rawPriceInput !== ""
+            ? money(form, "price_per_purchase_unit", `ราคาต่อ${effectivePurchaseUnit}`)
+            : Number(current.price_per_purchase_unit_satang);
 
       update = {
         ...update,
         purchase_unit: effectivePurchaseUnit,
-        base_unit: rawBaseUnit || String(current.base_unit ?? "ชิ้น"),
+        base_unit: rawBaseUnit || String(current.base_unit ?? "กรัม"),
         units_per_purchase_unit: units,
         yield_auto: yieldAutoField(form),
         price_per_purchase_unit_satang: pricePerPurchaseUnit,
         weighted_unit_cost_satang: roundCost(pricePerPurchaseUnit / units),
       };
       if (units !== Number(current.units_per_purchase_unit)) update.yield_updated_at = now;
+    } else {
+      update = {
+        ...update,
+        purchase_unit: null,
+        base_unit: POOLED_UNIT,
+        units_per_purchase_unit: 1,
+        yield_auto: false,
+      };
     }
     let { error } = await supabase.from("ingredients").update(update).eq("id", ingredientId);
     if (error && error.code === "22P02" && error.message.includes("bigint") && update.weighted_unit_cost_satang !== undefined) {
@@ -258,19 +379,35 @@ export async function updateIngredient(form: FormData): Promise<ActionState> {
 
 type PerUnitIngredient = { id: string; name: string; base_unit: string; purchase_unit: string | null; units_per_purchase_unit: number; yield_auto: boolean };
 
-/** Units of `ingredientId` sold (confirmed sales) in [start, end), using today's recipe quantities and batch yields. */
+/** Units of `ingredientId` sold (confirmed sales) in [start, end), using menu.recipe_yield (with legacy menu_yields fallback). */
 async function piecesSold(supabase: SupabaseClient, ingredientId: string, start: Date, end: Date) {
   const [{ data: recipe, error }, yieldsSetting] = await Promise.all([
     supabase.from("menu_recipe_items").select("menu_id,quantity").eq("ingredient_id", ingredientId),
     supabase.from("settings").select("value").eq("key", MENU_YIELDS_SETTINGS_KEY).maybeSingle(),
   ]);
   if (error) dbError(error);
+  const recipeRows = (recipe ?? []) as Row[];
+  const menuIds = [...new Set(recipeRows.map((r) => String(r.menu_id)))];
+  if (!menuIds.length) return 0;
+
+  const menuColYield = new Map<string, number>();
+  const { data: menuYieldRows, error: menuYieldErr } = await supabase
+    .from("menus")
+    .select("id,recipe_yield")
+    .in("id", menuIds);
+  if (!menuYieldErr && Array.isArray(menuYieldRows)) {
+    for (const m of menuYieldRows as Row[]) {
+      const y = Number(m.recipe_yield);
+      if (Number.isFinite(y) && y > 0) menuColYield.set(String(m.id), y);
+    }
+  }
+
   const rawYields = (yieldsSetting?.data?.value ?? {}) as Record<string, unknown>;
   const perMenu = new Map<string, number>();
-  for (const r of recipe as Row[]) {
+  for (const r of recipeRows) {
     const menuId = String(r.menu_id);
-    const yieldVal = Number(rawYields[menuId]);
-    const divisor = Number.isFinite(yieldVal) && yieldVal > 0 ? yieldVal : 1;
+    const legacyVal = Number(rawYields[menuId]);
+    const divisor = resolveEffectiveRecipeYield(menuColYield.get(menuId) ?? null, Number.isFinite(legacyVal) ? legacyVal : null);
     perMenu.set(menuId, (perMenu.get(menuId) ?? 0) + Number(r.quantity) / divisor);
   }
   if (!perMenu.size) return 0;
@@ -288,8 +425,12 @@ async function piecesSold(supabase: SupabaseClient, ingredientId: string, start:
 
 /**
  * After a purchase of a per-unit ingredient:
- * price per purchase_unit = weighted average of the last 30 days; units per purchase_unit learned from sales when auto;
+ * price per purchase_unit = weighted average of the last 30 days;
  * cost per base_unit = price per purchase_unit ÷ units per purchase_unit; then menus using it are re-costed.
+ *
+ * IMPORTANT: Never overwrites `units_per_purchase_unit` automatically!
+ * When `yield_auto` is enabled on non-physical unit conversions, observed yield is stored separately
+ * as a suggestion (`observed_yield_per_purchase_unit`) for the user to review and confirm explicitly.
  */
 async function refreshPerUnitCost(supabase: SupabaseClient, ingredient: PerUnitIngredient) {
   const data = await readCostRows((from, to) => supabase.from("ingredient_purchases").select("id,purchased_at,price_satang,purchased_quantity")
@@ -299,31 +440,127 @@ async function refreshPerUnitCost(supabase: SupabaseClient, ingredient: PerUnitI
     quantity: p.purchased_quantity === null ? null : Number(p.purchased_quantity),
   }));
   const pricePerUnit = roundCost(weightedPricePerUnit(purchases));
-  let units = Number(ingredient.units_per_purchase_unit) || 1;
-  let learned = false;
-  if (ingredient.yield_auto) {
+  const units = Number(ingredient.units_per_purchase_unit) || 1;
+  let observedSuggestion: number | null = null;
+
+  if (ingredient.yield_auto && !isPhysicalUnitConversion(ingredient.purchase_unit, ingredient.base_unit)) {
     const window = yieldWindow(purchases);
     if (window) {
       const value = learnedYield(await piecesSold(supabase, ingredient.id, window.start, window.end), window.quantity, units);
-      if (value !== null) { units = value; learned = true; }
+      if (value !== null && Math.abs(value - units) >= 0.1) {
+        observedSuggestion = value;
+      }
     }
   }
   const now = new Date().toISOString();
   const unitCost = roundCost(pricePerUnit / units);
-  let { error: updateError } = await supabase.from("ingredients").update({
-    price_per_purchase_unit_satang: pricePerUnit, units_per_purchase_unit: units, weighted_unit_cost_satang: unitCost, updated_at: now,
-    ...(learned ? { yield_updated_at: now } : {}),
-  }).eq("id", ingredient.id);
+  const basePayload: Row = {
+    price_per_purchase_unit_satang: pricePerUnit,
+    weighted_unit_cost_satang: unitCost,
+    updated_at: now,
+  };
+  const payloadWithObs: Row = observedSuggestion !== null
+    ? { ...basePayload, observed_yield_per_purchase_unit: observedSuggestion, observed_yield_updated_at: now }
+    : basePayload;
+
+  let { error: updateError } = await supabase.from("ingredients").update(payloadWithObs).eq("id", ingredient.id);
+  if (
+    updateError &&
+    (updateError.code === "42703" || updateError.code === "PGRST204" || String(updateError.message ?? "").includes("observed_yield"))
+  ) {
+    const fallbackNoObs = await supabase.from("ingredients").update(basePayload).eq("id", ingredient.id);
+    updateError = fallbackNoObs.error;
+  }
   if (updateError && updateError.code === "22P02" && updateError.message.includes("bigint")) {
     const fallbackUpdate = await supabase.from("ingredients").update({
-      price_per_purchase_unit_satang: Math.round(pricePerUnit), units_per_purchase_unit: units, weighted_unit_cost_satang: Math.round(unitCost), updated_at: now,
-      ...(learned ? { yield_updated_at: now } : {}),
+      price_per_purchase_unit_satang: Math.round(pricePerUnit),
+      weighted_unit_cost_satang: Math.round(unitCost),
+      updated_at: now,
     }).eq("id", ingredient.id);
     updateError = fallbackUpdate.error;
   }
   if (updateError) dbError(updateError);
   await recalculateMenuCosts(supabase, await menusUsing(supabase, "ingredient_id", ingredient.id));
-  return `${stripShopPrefix(ingredient.name)} ตก${ingredient.base_unit}ละ ${formatUnitCost(unitCost)} (${units.toLocaleString("th-TH")} ${ingredient.base_unit}/${ingredient.purchase_unit ?? "หน่วย"})`;
+  const suggestionNote =
+    observedSuggestion !== null
+      ? ` (พบค่าเฉลี่ยจากยอดขาย ~${observedSuggestion.toLocaleString("th-TH")} ${ingredient.base_unit}/${ingredient.purchase_unit ?? "หน่วย"} — ตรวจสอบและกดยืนยันได้ที่หน้ารายการ)`
+      : "";
+  return `${stripShopPrefix(ingredient.name)} ตก${ingredient.base_unit}ละ ${formatUnitCost(unitCost)} (${units.toLocaleString("th-TH")} ${ingredient.base_unit}/${ingredient.purchase_unit ?? "หน่วย"})${suggestionNote}`;
+}
+
+/** Explicitly confirms and applies a sales-observed yield suggestion to an ingredient (never auto-overwrites). */
+export async function applyObservedYield(form: FormData): Promise<ActionState> {
+  return runAction(async ({ supabase, catalogShopId }) => {
+    const ingredientId = id(form);
+    const { data: ing, error: readErr } = await supabase
+      .from("ingredients")
+      .select("id,name,costing,purchase_unit,base_unit,units_per_purchase_unit,price_per_purchase_unit_satang,observed_yield_per_purchase_unit")
+      .eq("id", ingredientId)
+      .maybeSingle();
+    if (readErr) dbError(readErr);
+    if (!ing || !matchesShopText(String((ing as Row).name ?? ""), catalogShopId)) {
+      throw new InputError("ไม่พบรายการในคลังปัจจุบัน");
+    }
+    const row = ing as Row;
+    if (String(row.costing) === "pooled") {
+      throw new InputError("รายการที่คิดเป็น % ไม่มีจำนวนหน่วยต่อหน่วยซื้อ");
+    }
+    if (isPhysicalUnitConversion(String(row.purchase_unit ?? ""), String(row.base_unit ?? ""))) {
+      throw new InputError("หน่วยวัดมาตรฐานทางกายภาพ (เช่น กก.→กรัม หรือ ลิตร→มล.) ไม่สามารถเขียนทับด้วยค่าประมาณจากยอดขายได้");
+    }
+    const suggested = Number(row.observed_yield_per_purchase_unit ?? 0);
+    if (!Number.isFinite(suggested) || suggested <= 0) {
+      throw new InputError("ไม่พบค่าผลผลิตที่แนะนำสำหรับรายการนี้");
+    }
+    const pricePerPurchase = Number(row.price_per_purchase_unit_satang ?? 0);
+    const nextUnitCost = pricePerPurchase > 0 ? roundCost(pricePerPurchase / suggested) : 0;
+    const now = new Date().toISOString();
+    const { error: updErr } = await supabase
+      .from("ingredients")
+      .update({
+        units_per_purchase_unit: suggested,
+        weighted_unit_cost_satang: nextUnitCost,
+        yield_updated_at: now,
+        observed_yield_per_purchase_unit: null,
+        observed_yield_updated_at: null,
+        updated_at: now,
+      })
+      .eq("id", ingredientId);
+    if (updErr) dbError(updErr);
+    await recalculateMenuCosts(supabase, await menusUsing(supabase, "ingredient_id", ingredientId));
+    revalidateCosts();
+    return {
+      ok: true,
+      message: `อัปเดตค่าประมาณเป็น ${suggested.toLocaleString("th-TH")} ${row.base_unit}/${row.purchase_unit ?? "หน่วย"} และคำนวณต้นทุนใหม่แล้ว`,
+    };
+  });
+}
+
+/** Dismisses a pending sales-observed yield suggestion while keeping the user's configured units unchanged. */
+export async function dismissObservedYield(form: FormData): Promise<ActionState> {
+  return runAction(async ({ supabase, catalogShopId }) => {
+    const ingredientId = id(form);
+    const { data: ing, error: readErr } = await supabase
+      .from("ingredients")
+      .select("id,name")
+      .eq("id", ingredientId)
+      .maybeSingle();
+    if (readErr) dbError(readErr);
+    if (!ing || !matchesShopText(String((ing as Row).name ?? ""), catalogShopId)) {
+      throw new InputError("ไม่พบรายการในคลังปัจจุบัน");
+    }
+    const { error: updErr } = await supabase
+      .from("ingredients")
+      .update({
+        observed_yield_per_purchase_unit: null,
+        observed_yield_updated_at: null,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", ingredientId);
+    if (updErr) dbError(updErr);
+    revalidateCosts();
+    return { ok: true, message: "คงค่าการแปลงหน่วยเดิมไว้แล้ว" };
+  });
 }
 
 /**
@@ -376,9 +613,22 @@ export async function recordIngredientPurchases(form: FormData): Promise<ActionS
       }
       const qty = amountOrZero(form, `qty_${ingredientId}`, `จำนวน${name}`);
       if (!qty) continue;
-      const unitPrice = money(form, `unit_price_${ingredientId}`, `ราคาต่อ${r.purchase_unit ?? "หน่วย"}ของ${name}`, { required: true, positive: true });
+      const totalPrice = money(form, `total_price_${ingredientId}`, `ราคารวมของ${name}`);
+      const rawUnitPriceInput = String(form.get(`unit_price_${ingredientId}`) ?? "").trim();
+      const unitPrice =
+        rawUnitPriceInput !== ""
+          ? money(form, `unit_price_${ingredientId}`, `ราคาต่อ${r.purchase_unit ?? "หน่วย"}ของ${name}`, {
+              required: totalPrice <= 0,
+              positive: totalPrice <= 0,
+            })
+          : totalPrice > 0
+            ? Math.round(totalPrice / qty)
+            : money(form, `unit_price_${ingredientId}`, `ราคาต่อ${r.purchase_unit ?? "หน่วย"}ของ${name}`, {
+                required: true,
+                positive: true,
+              });
       const unit = String(r.purchase_unit ?? r.base_unit);
-      const priceSatang = Math.round(qty * unitPrice);
+      const priceSatang = totalPrice > 0 ? totalPrice : Math.round(qty * unitPrice);
       pairs.push({
         purchase: {
           owner_id: user.id, ingredient_id: ingredientId, purchased_at: purchasedAt, price_satang: priceSatang,
@@ -398,10 +648,34 @@ export async function recordIngredientPurchases(form: FormData): Promise<ActionS
       });
     }
     if (!pairs.length) throw new InputError("กรอกอย่างน้อย 1 รายการ");
-    await insertIngredientPurchasesWithExpenseLinks(supabase, pairs);
+    const inserted = await insertIngredientPurchasesWithExpenseLinks(supabase, pairs);
+    const stockEnabled = await isLocationStockTrackingEnabled(supabase, user.id, shopId);
+
+    if (stockEnabled) {
+      const unitsByIng = new Map(perUnit.map((i) => [i.id, i.units_per_purchase_unit]));
+      for (let idx = 0; idx < pairs.length; idx++) {
+        const pur = pairs[idx].purchase;
+        const ingId = String(pur.ingredient_id ?? "");
+        const qty = Number(pur.purchased_quantity ?? 0);
+        const units = unitsByIng.get(ingId);
+        if (units && qty > 0) {
+          await tryRecordPurchaseStockIn(supabase, {
+            locationShopId: shopId,
+            ingredientId: ingId,
+            quantityBase: qty * units,
+            totalCostSatang: Number(pur.price_satang ?? 0),
+            purchaseId: inserted.purchaseIds[idx] ?? null,
+            occurredAt: purchasedAt,
+          });
+        }
+      }
+    }
 
     const notes: string[] = [];
-    for (const ingredient of perUnit) notes.push(await refreshPerUnitCost(supabase, ingredient));
+    const preserveCatalogOwnerCost = stockEnabled && shopId !== inventoryShopId;
+    if (!preserveCatalogOwnerCost) {
+      for (const ingredient of perUnit) notes.push(await refreshPerUnitCost(supabase, ingredient));
+    }
     revalidateCosts();
     return { ok: true, message: [`บันทึกการซื้อ ${pairs.length} รายการแล้ว · ลงในรายการค่าใช้จ่ายแล้ว`, ...notes].join(" · ") };
   });
@@ -556,7 +830,22 @@ async function recordPackagingPurchase(
   }
 
   try {
-    const unitCost = await refreshPackagingCost(supabase, item.id);
+    const stockEnabled = await isLocationStockTrackingEnabled(supabase, ownerId, activeShopId);
+    const itemCatalogShopId = decodeShopText(item.name).shopId;
+    if (stockEnabled && purchase.packQuantity > 0) {
+      await tryRecordPurchaseStockIn(supabase, {
+        locationShopId: activeShopId,
+        packagingItemId: item.id,
+        quantityBase: purchase.packQuantity,
+        totalCostSatang: purchase.price,
+        purchaseId,
+        occurredAt: purchase.purchasedAt.toISOString(),
+      });
+    }
+    const preserveCatalogOwnerCost = stockEnabled && activeShopId !== itemCatalogShopId;
+    const unitCost = preserveCatalogOwnerCost
+      ? roundCost(purchase.price / Math.max(1, purchase.packQuantity))
+      : await refreshPackagingCost(supabase, item.id);
     return { unitCost, expenseId, purchaseId, packagingItemId: item.id };
   } catch (costError) {
     await supabase.from("packaging_purchases").delete().eq("id", purchaseId);
@@ -737,6 +1026,7 @@ export type ItemizedPurchasePayload = {
     ingredientId: string;
     quantity: number;
     unitPriceSatang: number;
+    totalPriceSatang?: number;
   }>;
   pooledItems?: Array<{
     ingredientId: string;
@@ -818,7 +1108,10 @@ export async function saveItemizedExpenseAction(payload: ItemizedPurchasePayload
         const rawName = String(r.name);
         const { text: cleanName } = decodeShopText(rawName);
         const unit = String(r.purchase_unit ?? r.base_unit);
-        const priceSatang = Math.round(item.quantity * item.unitPriceSatang);
+        const priceSatang =
+          item.totalPriceSatang && item.totalPriceSatang > 0
+            ? Math.round(item.totalPriceSatang)
+            : Math.round(item.quantity * item.unitPriceSatang);
         if (priceSatang <= 0) continue;
         totalSatang += priceSatang;
 
@@ -970,8 +1263,32 @@ export async function saveItemizedExpenseAction(payload: ItemizedPurchasePayload
         packagingResults.push(result);
       }
 
-      for (const ingredient of perUnitToRefresh) {
-        notes.push(await refreshPerUnitCost(supabase, ingredient));
+      const stockEnabled = await isLocationStockTrackingEnabled(supabase, user.id, shopId);
+      if (stockEnabled && ingPairs.length > 0) {
+        const unitsByIng = new Map(perUnitToRefresh.map((i) => [i.id, i.units_per_purchase_unit]));
+        for (let idx = 0; idx < ingPairs.length; idx++) {
+          const pur = ingPairs[idx].purchase;
+          const ingId = String(pur.ingredient_id ?? "");
+          const qty = Number(pur.purchased_quantity ?? 0);
+          const units = unitsByIng.get(ingId);
+          if (units && qty > 0) {
+            await tryRecordPurchaseStockIn(supabase, {
+              locationShopId: shopId,
+              ingredientId: ingId,
+              quantityBase: qty * units,
+              totalCostSatang: Number(pur.price_satang ?? 0),
+              purchaseId: ingredientInsertResult.purchaseIds[idx] ?? null,
+              occurredAt: purchasedAtIso,
+            });
+          }
+        }
+      }
+
+      const preserveCatalogOwnerCost = stockEnabled && shopId !== inventoryShopId;
+      if (!preserveCatalogOwnerCost) {
+        for (const ingredient of perUnitToRefresh) {
+          notes.push(await refreshPerUnitCost(supabase, ingredient));
+        }
       }
     } catch (error) {
       const packagingPurchaseIds = packagingResults.map((row) => row.purchaseId);
@@ -1056,6 +1373,7 @@ export async function deleteIngredient(form: FormData): Promise<ActionState> {
     if (!ingRow || !matchesShopText(String((ingRow as Row).name ?? ""), inventoryShopId)) {
       throw new InputError("ไม่พบรายการในคลังวัตถุดิบของร้านปัจจุบัน");
     }
+    await assertNoStockHistory(supabase, "ingredient", ingredientId);
     const ingName = String((ingRow as Row).name ?? "");
     const { text: cleanIngName } = decodeShopText(ingName);
 
@@ -1181,6 +1499,7 @@ export async function deletePackaging(form: FormData): Promise<ActionState> {
     if (!packRow || !matchesShopText(String((packRow as Row).name ?? ""), inventoryShopId)) {
       throw new InputError("ไม่พบรายการในคลังวัตถุดิบของร้านปัจจุบัน");
     }
+    await assertNoStockHistory(supabase, "packaging", packagingId);
     const affectedMenuIds = await menusUsing(supabase, "packaging_item_id", packagingId);
     if (affectedMenuIds.length > 0) {
       const { error: recipeDelErr } = await supabase

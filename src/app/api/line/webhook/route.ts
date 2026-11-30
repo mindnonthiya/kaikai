@@ -41,7 +41,12 @@ export async function GET() {
 export async function POST(request: Request) {
   try {
     const url = new URL(request.url);
-    const webhookSecret = (url.searchParams.get("w") ?? url.searchParams.get("secret") ?? "").trim();
+    const webhookSecret = (
+      url.searchParams.get("w") ??
+      url.searchParams.get("shop") ??
+      url.searchParams.get("secret") ??
+      ""
+    ).trim();
     const rawBody = await request.text();
 
     if (!rawBody || !hasSupabaseEnv || !webhookSecret) {

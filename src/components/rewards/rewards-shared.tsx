@@ -57,6 +57,7 @@ export function LineProfileAvatar({
 export function formatActionLabel(action: string): string {
   switch (action) {
     case "qr_claim":
+    case "scan_claim":
       return "สแกน QR รับแต้ม";
     case "coupon_redeem":
       return "ลูกค้าใช้สิทธิ์คูปอง";

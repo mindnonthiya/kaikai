@@ -198,7 +198,7 @@ begin
   from public.loyalty_logs
   where owner_id = v_user_id
     and shop_scope_id = v_shop
-    and action = 'qr_claim'
+    and action in ('qr_claim', 'scan_claim')
     and created_at >= p_seven_days_ago;
 
   return jsonb_build_object(

@@ -1488,4 +1488,79 @@ grant execute on function public.complete_loyalty_push_job(uuid, text, text, tex
 revoke all on function public.claim_due_loyalty_push_jobs_batch(text, text, integer) from public;
 grant execute on function public.claim_due_loyalty_push_jobs_batch(text, text, integer) to service_role, anon, authenticated;
 
+-- 4.9 Update get_loyalty_admin_overview_stats to count both 'qr_claim' and 'scan_claim' actions
+create or replace function public.get_loyalty_admin_overview_stats(
+  p_shop_scope_id text,
+  p_today_start timestamptz,
+  p_seven_days_ago timestamptz
+) returns jsonb
+language plpgsql
+security invoker
+set search_path = public, pg_temp
+as $$
+declare
+  v_user_id uuid := auth.uid();
+  v_shop text := coalesce(nullif(trim(p_shop_scope_id), ''), 'default');
+  v_total_members bigint := 0;
+  v_ready_coupons bigint := 0;
+  v_used_coupons bigint := 0;
+  v_failed_push bigint := 0;
+  v_pending_push bigint := 0;
+  v_scans_today bigint := 0;
+  v_points_today bigint := 0;
+  v_scans_7d bigint := 0;
+  v_points_7d bigint := 0;
+begin
+  if v_user_id is null then
+    return jsonb_build_object('ok', false, 'message', 'UNAUTHORIZED');
+  end if;
+
+  select count(*) into v_total_members
+  from public.loyalty_members
+  where owner_id = v_user_id and shop_scope_id = v_shop;
+
+  select
+    count(*) filter (where status = 'unclaimed'),
+    count(*) filter (where status = 'claimed')
+  into v_ready_coupons, v_used_coupons
+  from public.loyalty_coupons
+  where owner_id = v_user_id and shop_scope_id = v_shop;
+
+  select
+    count(*) filter (where status in ('failed_network', 'failed_quota', 'failed_auth', 'failed_recipient')),
+    count(*) filter (where status in ('pending', 'processing') and created_at >= now() - interval '10 minutes')
+  into v_failed_push, v_pending_push
+  from public.loyalty_push_queue
+  where owner_id = v_user_id and shop_scope_id = v_shop;
+
+  select
+    count(*),
+    coalesce(sum(greatest(0, points_delta)), 0),
+    count(*) filter (where created_at >= p_today_start),
+    coalesce(sum(greatest(0, points_delta)) filter (where created_at >= p_today_start), 0)
+  into v_scans_7d, v_points_7d, v_scans_today, v_points_today
+  from public.loyalty_logs
+  where owner_id = v_user_id
+    and shop_scope_id = v_shop
+    and action in ('qr_claim', 'scan_claim')
+    and created_at >= p_seven_days_ago;
+
+  return jsonb_build_object(
+    'ok', true,
+    'totalMembers', coalesce(v_total_members, 0),
+    'readyCouponsCount', coalesce(v_ready_coupons, 0),
+    'usedCouponsCount', coalesce(v_used_coupons, 0),
+    'failedPushCount', coalesce(v_failed_push, 0),
+    'pendingPushCount', coalesce(v_pending_push, 0),
+    'scansTodayCount', coalesce(v_scans_today, 0),
+    'pointsTodayCount', coalesce(v_points_today, 0),
+    'scans7dCount', coalesce(v_scans_7d, 0),
+    'points7dCount', coalesce(v_points_7d, 0)
+  );
+end;
+$$;
+
+revoke all on function public.get_loyalty_admin_overview_stats(text, timestamptz, timestamptz) from public;
+grant execute on function public.get_loyalty_admin_overview_stats(text, timestamptz, timestamptz) to authenticated;
+
 notify pgrst, 'reload schema';

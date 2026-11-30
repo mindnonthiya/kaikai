@@ -2,9 +2,31 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { readCostRows } from "@/lib/cost-rows";
 import { recipeCostParts } from "@/lib/analytics";
+import { resolveEffectiveRecipeYield } from "@/lib/inventory-math";
 import { MENU_YIELDS_SETTINGS_KEY } from "@/lib/data/queries";
 import type { RecipeItemRecord } from "@/lib/data/types";
 import { dbError } from "@/lib/server-action";
+
+async function readMenuCostRows(supabase: SupabaseClient, menuIds?: string[]) {
+  try {
+    return await readCostRows((from, to) => {
+      let q = supabase.from("menus").select("id,current_cost_satang,packaging_cost_satang,recipe_yield");
+      if (menuIds) q = q.in("id", menuIds);
+      return q.order("id").range(from, to);
+    });
+  } catch (err: unknown) {
+    const code = (err as { code?: string })?.code;
+    const msg = String((err as { message?: string })?.message ?? err ?? "");
+    if (code === "42703" || code === "PGRST204" || msg.includes("recipe_yield")) {
+      return await readCostRows((from, to) => {
+        let q = supabase.from("menus").select("id,current_cost_satang,packaging_cost_satang");
+        if (menuIds) q = q.in("id", menuIds);
+        return q.order("id").range(from, to);
+      });
+    }
+    throw err;
+  }
+}
 
 /**
  * cost per dish = (per-unit ingredients in the recipe ÷ recipe_yield) + per-order packaging.
@@ -16,11 +38,7 @@ import { dbError } from "@/lib/server-action";
 export async function recalculateMenuCosts(supabase: SupabaseClient, menuIds?: string[]) {
   if (menuIds && !menuIds.length) return;
   const [menuRows, recipeRows, ingredientRows, packagingRows, yieldsSetting] = await Promise.all([
-    readCostRows((from, to) => {
-      let q = supabase.from("menus").select("id,current_cost_satang,packaging_cost_satang");
-      if (menuIds) q = q.in("id", menuIds);
-      return q.order("id").range(from, to);
-    }),
+    readMenuCostRows(supabase, menuIds),
     readCostRows((from, to) => {
       let q = supabase.from("menu_recipe_items").select("id,menu_id,ingredient_id,packaging_item_id,quantity");
       if (menuIds) q = q.in("menu_id", menuIds);
@@ -51,7 +69,10 @@ export async function recalculateMenuCosts(supabase: SupabaseClient, menuIds?: s
   const updates: Promise<unknown>[] = [];
   for (const menu of menuRows) {
     const menuId = String(menu.id);
-    const recipeYield = menuYields.get(menuId) ?? (Number(menu.recipe_yield) || 1);
+    const recipeYield = resolveEffectiveRecipeYield(
+      menu.recipe_yield === undefined || menu.recipe_yield === null ? null : Number(menu.recipe_yield),
+      menuYields.get(menuId),
+    );
     const parts = recipeCostParts(byMenu.get(menuId) ?? [], ingredientCost, packagingCost, recipeYield);
     const total = Math.round(parts.ingredients + parts.packaging);
     const pack = Math.round(parts.packaging);

@@ -6,10 +6,12 @@ import { PresetManager } from "@/components/preset-manager";
 import { ProfileAvatarField } from "@/components/profile-avatar-field";
 import { PwaSettingsCard } from "@/components/pwa-install";
 import { ShopSwitcherCard } from "@/components/shop-switcher-card";
+import { LocationSetupCard } from "@/components/location-setup-card";
 import { LoyaltySettingsCard } from "@/components/loyalty-settings-card";
 import { fetchLoyaltySettingsSummary } from "@/app/actions/loyalty";
 import { changePassword, saveProfile, saveSaleSettings, syncHistoricalSalesCosts } from "@/app/actions/settings";
 import { POOLED_MIN_DAYS, formatPercentBps } from "@/lib/analytics";
+import { fetchLocations } from "@/lib/data/inventory-queries";
 import { fetchMenus, fetchPooledRate, fetchPricePresets, fetchProfile, fetchSaleSettings, fetchShops } from "@/lib/data/queries";
 import { DEFAULT_UNIT_LABEL, UNIT_LABEL_OPTIONS } from "@/lib/data/types";
 import { hasSupabaseEnv } from "@/lib/env";
@@ -18,16 +20,18 @@ import { getOcrProvider } from "@/lib/ocr/types";
 import { DAY_START_HOUR_OPTIONS, DEFAULT_DAY_START_HOUR } from "@/lib/time";
 
 export default async function SettingsPage() {
-  const [profile, shopsData, saleSettings, menus, presets] = await Promise.all([
+  const [profile, shopsData, saleSettings, menus, presets, locationsData] = await Promise.all([
     fetchProfile(),
     fetchShops(),
     fetchSaleSettings(),
     fetchMenus(),
     fetchPricePresets(),
+    fetchLocations(),
   ]);
   const pooled = await fetchPooledRate(saleSettings);
   const ocrProvider = getOcrProvider();
   const activeShopId = shopsData.activeShopId;
+  const activeLocation = locationsData.locations.find((l) => l.shopId === activeShopId) ?? locationsData.locations[0];
   const loyaltySummary = await fetchLoyaltySettingsSummary(activeShopId, profile.shopName);
 
   return (
@@ -46,6 +50,12 @@ export default async function SettingsPage() {
       />
 
       <div className="settings-grid" key={activeShopId}>
+        {activeLocation && (
+          <LocationSetupCard
+            location={activeLocation}
+            locationsCount={locationsData.locations.length}
+          />
+        )}
         <section className="panel settings-card">
           <h2>ข้อมูลร้านที่กำลังเปิดอยู่ ({profile.shopName})</h2>
           <ActionForm

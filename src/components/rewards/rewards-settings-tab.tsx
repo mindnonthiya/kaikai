@@ -13,6 +13,7 @@ export function RewardsSettingsTab({
   onChangeLiffIdDraft,
   liffEndpointUrl,
   webhookUrl,
+  cardPreviewUrl,
   copiedKey,
   isPending,
   onCopyText,
@@ -24,6 +25,7 @@ export function RewardsSettingsTab({
   onChangeLiffIdDraft: (val: string) => void;
   liffEndpointUrl: string;
   webhookUrl: string;
+  cardPreviewUrl: string;
   copiedKey: string | null;
   isPending: boolean;
   onCopyText: (key: string, textToCopy: string) => void;
@@ -368,6 +370,23 @@ export function RewardsSettingsTab({
                   >
                     {copiedKey === "webhook" ? <Check size={15} /> : <Copy size={15} />}
                     {copiedKey === "webhook" ? "คัดลอกแล้ว" : "คัดลอก"}
+                  </button>
+                </div>
+
+                <div className="loyalty-copy-row">
+                  <div>
+                    <span className="loyalty-copy-label">
+                      3. ลิงก์สำหรับปุ่ม Rich Menu (นำไปวางในปุ่ม Reward ของ Rich Menu ใน LINE OA Manager)
+                    </span>
+                    <code className="loyalty-copy-code">{cardPreviewUrl}</code>
+                  </div>
+                  <button
+                    type="button"
+                    className="button ghost"
+                    onClick={() => onCopyText("rich-menu-card", cardPreviewUrl)}
+                  >
+                    {copiedKey === "rich-menu-card" ? <Check size={15} /> : <Copy size={15} />}
+                    {copiedKey === "rich-menu-card" ? "คัดลอกแล้ว" : "คัดลอก"}
                   </button>
                 </div>
 

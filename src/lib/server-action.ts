@@ -22,10 +22,12 @@ export type Context = {
   user: User;
   shopId: string;
   /**
-   * Canonical shop ID that owns the ingredients & packaging catalog for `shopId`.
+   * Canonical shop ID that owns the ingredients & packaging catalog for `shopId` (Catalog Owner, NOT stock location).
    * Equals `shopId` when isolated, or the linked target shop ID when sharing ingredients.
    */
   inventoryShopId: string;
+  /** Semantic alias for `inventoryShopId` representing Catalog Owner (distinct from Stock Location). */
+  catalogShopId: string;
 };
 
 export async function getServerActiveShopId(): Promise<string> {
@@ -68,9 +70,9 @@ export async function runAction(fn: (ctx: Context) => Promise<ActionState | void
       rawShopId === DEFAULT_SHOP_ID || rawShops.some((s) => s && normalizeShopId(s.id) === rawShopId)
         ? rawShopId
         : DEFAULT_SHOP_ID;
-    const inventoryShopId = resolveInventoryShopId(shopId, rawShops);
+    const catalogShopId = resolveInventoryShopId(shopId, rawShops);
 
-    return (await fn({ supabase, user, shopId, inventoryShopId })) ?? { ok: true };
+    return (await fn({ supabase, user, shopId, inventoryShopId: catalogShopId, catalogShopId })) ?? { ok: true };
   } catch (error) {
     if (error instanceof InputError) return { error: error.message };
     console.error(error);

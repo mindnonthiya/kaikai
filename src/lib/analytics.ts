@@ -346,23 +346,38 @@ export type RecipeIngredientBreakdownRow = {
   batchCost: number;
   /** Cost of this ingredient per 1 sold serving (satang). */
   perServingCost: number;
-  /** Share of total recipe quantity in basis points (e.g. 4000 = 40.0% of recipe formula). */
-  quantityShareBps: number;
+  /** Share of total recipe quantity in basis points when all items share one unit; null when mixed units exist. */
+  quantityShareBps: number | null;
+  /** Share within items of the same unit when the recipe has mixed units (present only when >=2 items share this unit). */
+  sameUnitQuantityShareBps?: number;
   /** Share of total recipe ingredient cost in basis points (e.g. 2760 = 27.6% of ingredient cost). */
   costShareBps: number;
 };
 
 export type RecipeIngredientBreakdown = {
   recipeYield: number;
-  totalRecipeQuantity: number;
+  /** Sum of recipe quantities when all ingredients share one unit; null when mixed units (e.g. g + ml + pieces) exist. */
+  totalRecipeQuantity: number | null;
+  /** True when the recipe combines different measurement units. */
+  hasMixedUnits?: boolean;
   batchIngredientCost: number;
   perServingIngredientCost: number;
   rows: RecipeIngredientBreakdownRow[];
 };
 
+function normalizeRecipeUnit(unit: string | null | undefined): string {
+  const raw = (unit ?? "").normalize("NFKC").trim().toLowerCase().replace(/\.$/, "");
+  if (raw === "g" || raw === "gm" || raw === "gram" || raw === "grams" || raw === "กรัม") return "g";
+  if (raw === "kg" || raw === "กก" || raw === "กิโล" || raw === "กิโลกรัม") return "kg";
+  if (raw === "ml" || raw === "มล" || raw === "มิลลิลิตร") return "ml";
+  if (raw === "l" || raw === "lt" || raw === "liter" || raw === "litre" || raw === "ลิตร") return "l";
+  return raw;
+}
+
 /**
  * Computes the percentage formula breakdown (quantity % and cost %) for a menu's recipe ingredients.
- * Supports both single-serving recipes (`recipeYield = 1`) and batch recipes (e.g. crepe batter `recipeYield = 30`).
+ * Supports both single-serving recipes (`recipeYield = 1`) and batch recipes (e.g. `recipeYield = 30`).
+ * Never sums incompatible units (e.g. grams + ml + pieces) into a single quantity percentage.
  */
 export function recipeIngredientBreakdown(
   items: Array<{ ingredientId: string | null; quantity: number }>,
@@ -380,28 +395,35 @@ export function recipeIngredientBreakdown(
 
   let totalQty = 0;
   let totalRawBatchCost = 0;
+  const unitTotals = new Map<string, { total: number; count: number }>();
   const rawRows: Array<{
     ing: Pick<IngredientRecord, "id" | "name" | "baseUnit" | "unitCost" | "costing">;
+    normUnit: string;
     quantity: number;
     rawBatchCost: number;
   }> = [];
 
   for (const [ingId, qty] of aggregated.entries()) {
     const ing = ingMap.get(ingId)!;
+    const normUnit = normalizeRecipeUnit(ing.baseUnit);
     const rawBatchCost = qty * (ing.unitCost || 0);
     totalQty += qty;
     totalRawBatchCost += rawBatchCost;
-    rawRows.push({ ing, quantity: qty, rawBatchCost });
+    const prevUnit = unitTotals.get(normUnit) ?? { total: 0, count: 0 };
+    unitTotals.set(normUnit, { total: prevUnit.total + qty, count: prevUnit.count + 1 });
+    rawRows.push({ ing, normUnit, quantity: qty, rawBatchCost });
   }
 
+  const hasMixedUnits = unitTotals.size > 1;
   const batchLines = rawRows.map((r) => ({ unitCost: r.ing.unitCost, quantity: r.quantity }));
   const batchIngredientCost = batchLines.length ? roundedMaterialCost(batchLines) : 0;
   const perServingIngredientCost = batchLines.length ? roundedBatchMaterialCost(batchLines, safeYield) : 0;
 
-  const rows: RecipeIngredientBreakdownRow[] = rawRows.map(({ ing, quantity, rawBatchCost }) => {
+  const rows: RecipeIngredientBreakdownRow[] = rawRows.map(({ ing, normUnit, quantity, rawBatchCost }) => {
     const batchCost = roundedMaterialCost([{ unitCost: ing.unitCost, quantity }]);
     const perServingCost = roundedBatchMaterialCost([{ unitCost: ing.unitCost, quantity }], safeYield);
-    return {
+    const unitGroup = unitTotals.get(normUnit);
+    const row: RecipeIngredientBreakdownRow = {
       ingredientId: ing.id,
       name: ing.name,
       baseUnit: ing.baseUnit,
@@ -409,20 +431,32 @@ export function recipeIngredientBreakdown(
       perServingQuantity: Math.round((quantity / safeYield) * 10_000) / 10_000,
       batchCost,
       perServingCost,
-      quantityShareBps: totalQty > 0 ? Math.round((quantity * 10_000) / totalQty) : 0,
+      quantityShareBps: hasMixedUnits
+        ? null
+        : totalQty > 0
+          ? Math.round((quantity * 10_000) / totalQty)
+          : 0,
       costShareBps: totalRawBatchCost > 0 ? Math.round((rawBatchCost * 10_000) / totalRawBatchCost) : 0,
     };
+    if (hasMixedUnits && unitGroup && unitGroup.count > 1 && unitGroup.total > 0) {
+      row.sameUnitQuantityShareBps = Math.round((quantity * 10_000) / unitGroup.total);
+    }
+    return row;
   });
 
-  rows.sort((a, b) => b.costShareBps - a.costShareBps || b.quantityShareBps - a.quantityShareBps);
+  rows.sort((a, b) => b.costShareBps - a.costShareBps || (b.quantityShareBps ?? 0) - (a.quantityShareBps ?? 0));
 
-  return {
+  const result: RecipeIngredientBreakdown = {
     recipeYield: safeYield,
-    totalRecipeQuantity: Math.round(totalQty * 10_000) / 10_000,
+    totalRecipeQuantity: hasMixedUnits ? null : Math.round(totalQty * 10_000) / 10_000,
     batchIngredientCost,
     perServingIngredientCost,
     rows,
   };
+  if (hasMixedUnits) {
+    result.hasMixedUnits = true;
+  }
+  return result;
 }
 
 export type IngredientUsageRow = {

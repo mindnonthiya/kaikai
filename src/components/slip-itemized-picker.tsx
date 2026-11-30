@@ -24,6 +24,7 @@ export type PackagingRowDraft = {
 export type ItemizedSelectionState = {
   perUnitQty: Record<string, string>; // ingredientId -> qty string (e.g. "2" or "1.5")
   perUnitPrice: Record<string, string>; // ingredientId -> baht string
+  perUnitTotal?: Record<string, string>; // ingredientId -> optional explicit total baht string
   pooledAmount: Record<string, string>; // ingredientId -> baht string
   packaging: Record<string, PackagingRowDraft>; // packagingId -> { packs, priceBaht, perPack }
   extras: ExtraExpenseDraft[];
@@ -36,6 +37,7 @@ export function createInitialItemizedState(
   return {
     perUnitQty: {},
     perUnitPrice: Object.fromEntries(perUnit.map((i) => [i.id, i.unitPrice])),
+    perUnitTotal: {},
     pooledAmount: {},
     packaging: Object.fromEntries(
       restockItems.map((i) => [
@@ -54,7 +56,12 @@ export type ComputedItemizedSummary = {
   packagingCount: number;
   extraCount: number;
   summaryParts: string[];
-  perUnitItems: Array<{ ingredientId: string; quantity: number; unitPriceSatang: number }>;
+  perUnitItems: Array<{
+    ingredientId: string;
+    quantity: number;
+    unitPriceSatang: number;
+    totalPriceSatang?: number;
+  }>;
   pooledItems: Array<{ ingredientId: string; amountSatang: number }>;
   packagingItems: Array<{
     packagingId: string;
@@ -86,15 +93,28 @@ export function computeItemizedSummary(
   for (const item of perUnit) {
     const rawQty = (state.perUnitQty[item.id] ?? "").trim().replace(/,/g, "");
     const qty = rawQty ? Number(rawQty) : 0;
+    const rawTotal = (state.perUnitTotal?.[item.id] ?? "").trim();
+    const explicitTotalSatang = rawTotal ? tryBahtToSatang(rawTotal) : null;
     const rawPrice = state.perUnitPrice[item.id] ?? item.unitPrice ?? "";
-    const unitPriceSatang = tryBahtToSatang(rawPrice);
+    const rawUnitPriceSatang = tryBahtToSatang(rawPrice);
+    const unitPriceSatang =
+      explicitTotalSatang && explicitTotalSatang > 0 && qty > 0
+        ? Math.round(explicitTotalSatang / qty)
+        : rawUnitPriceSatang;
+
     if (Number.isFinite(qty) && qty > 0 && unitPriceSatang && unitPriceSatang > 0) {
-      const lineSatang = Math.round(qty * unitPriceSatang);
+      const lineSatang =
+        explicitTotalSatang && explicitTotalSatang > 0
+          ? explicitTotalSatang
+          : Math.round(qty * unitPriceSatang);
       totalSatang += lineSatang;
       perUnitItems.push({
         ingredientId: item.id,
         quantity: qty,
         unitPriceSatang,
+        ...(explicitTotalSatang && explicitTotalSatang > 0
+          ? { totalPriceSatang: explicitTotalSatang }
+          : {}),
       });
       summaryParts.push(`${item.name} ${qty} ${item.purchaseUnit} (${formatBaht(lineSatang)})`);
     }
@@ -211,9 +231,17 @@ export function SlipItemizedPicker({
   }
 
   function setPerUnitQty(id: string, nextQty: string) {
+    const qtyNum = Number(nextQty.replace(/,/g, "")) || 0;
+    const rawTotal = (value.perUnitTotal?.[id] ?? "").trim();
+    const totalSatang = rawTotal ? tryBahtToSatang(rawTotal) : null;
+    const nextPerUnitPrice = { ...value.perUnitPrice };
+    if (qtyNum > 0 && totalSatang && totalSatang > 0) {
+      nextPerUnitPrice[id] = satangToBahtInput(Math.round(totalSatang / qtyNum));
+    }
     onChange({
       ...value,
       perUnitQty: { ...value.perUnitQty, [id]: nextQty },
+      perUnitPrice: nextPerUnitPrice,
     });
   }
 
@@ -224,9 +252,26 @@ export function SlipItemizedPicker({
   }
 
   function setPerUnitPrice(id: string, nextPrice: string) {
+    const nextTotals = { ...(value.perUnitTotal ?? {}) };
+    delete nextTotals[id];
     onChange({
       ...value,
       perUnitPrice: { ...value.perUnitPrice, [id]: nextPrice },
+      perUnitTotal: nextTotals,
+    });
+  }
+
+  function setPerUnitTotal(id: string, nextTotal: string) {
+    const qtyNum = Number((value.perUnitQty[id] ?? "0").replace(/,/g, "")) || 0;
+    const totalSatang = nextTotal.trim() ? tryBahtToSatang(nextTotal) : null;
+    const nextPerUnitPrice = { ...value.perUnitPrice };
+    if (qtyNum > 0 && totalSatang && totalSatang > 0) {
+      nextPerUnitPrice[id] = satangToBahtInput(Math.round(totalSatang / qtyNum));
+    }
+    onChange({
+      ...value,
+      perUnitTotal: { ...(value.perUnitTotal ?? {}), [id]: nextTotal },
+      perUnitPrice: nextPerUnitPrice,
     });
   }
 
@@ -336,15 +381,30 @@ export function SlipItemizedPicker({
                 {perUnit.map((item) => {
                   const rawQty = value.perUnitQty[item.id] ?? "";
                   const qty = Number(rawQty.replace(/,/g, "")) || 0;
+                  const rawTotal = value.perUnitTotal?.[item.id] ?? "";
+                  const explicitTotalSatang = rawTotal.trim() ? tryBahtToSatang(rawTotal) : null;
                   const rawPrice = (value.perUnitPrice[item.id] ?? "").trim()
                     ? value.perUnitPrice[item.id]
                     : item.unitPrice ?? "";
-                  const priceSatang = tryBahtToSatang(rawPrice);
+                  const priceSatang =
+                    explicitTotalSatang && explicitTotalSatang > 0 && qty > 0
+                      ? Math.round(explicitTotalSatang / qty)
+                      : tryBahtToSatang(rawPrice);
                   const lineSatang =
-                    qty > 0 && priceSatang ? Math.round(qty * priceSatang) : null;
+                    qty > 0
+                      ? explicitTotalSatang && explicitTotalSatang > 0
+                        ? explicitTotalSatang
+                        : priceSatang
+                          ? Math.round(qty * priceSatang)
+                          : null
+                      : null;
                   const hasDefaultPrice = Boolean(item.unitPrice && item.unitPrice.trim() !== "");
-                  const isEditingPrice = !hasDefaultPrice || editingPerUnitPriceIds.has(item.id);
-                  const isPriceModified = hasDefaultPrice && rawPrice !== item.unitPrice;
+                  const isEditingPrice =
+                    !hasDefaultPrice ||
+                    editingPerUnitPriceIds.has(item.id) ||
+                    Boolean(rawTotal.trim());
+                  const isPriceModified =
+                    hasDefaultPrice && (rawPrice !== item.unitPrice || Boolean(rawTotal.trim()));
 
                   return (
                     <div
@@ -416,56 +476,78 @@ export function SlipItemizedPicker({
                                 onClick={() => toggleEditPerUnitPrice(item.id)}
                               >
                                 <Pencil size={12} style={{ marginRight: 4 }} />
-                                แก้ราคา/{item.purchaseUnit} (ซื้อคนละร้าน)
+                                กรอกราคารวมตามบิล / แก้ราคาต่อ{item.purchaseUnit}
                               </button>
                             </div>
                           </div>
                         ) : (
-                          <label>
-                            <span
-                              style={{
-                                display: "flex",
-                                justifyContent: "space-between",
-                                alignItems: "center",
-                                gap: "6px",
-                              }}
-                            >
-                              <span>ราคาต่อ{item.purchaseUnit} (บาท)</span>
-                              {hasDefaultPrice && (
-                                <button
-                                  type="button"
-                                  className="link-button"
-                                  style={{ fontSize: "11px" }}
-                                  onClick={() => {
-                                    setPerUnitPrice(item.id, item.unitPrice);
-                                    toggleEditPerUnitPrice(item.id);
-                                  }}
-                                >
-                                  <RotateCcw size={11} />{" "}
-                                  {isPriceModified ? `คืนค่าเดิม (฿${item.unitPrice})` : "ล็อกราคาเดิม"}
-                                </button>
-                              )}
-                            </span>
-                            <input
-                              type="text"
-                              inputMode="decimal"
-                              value={rawPrice}
-                              placeholder="เช่น 115"
-                              onChange={(e) => setPerUnitPrice(item.id, e.target.value)}
-                            />
-                          </label>
+                          <div
+                            style={{
+                              display: "grid",
+                              gridTemplateColumns: "repeat(auto-fit, minmax(135px, 1fr))",
+                              gap: "8px",
+                            }}
+                          >
+                            <label>
+                              <span>ราคารวมที่จ่าย (บาท)</span>
+                              <input
+                                type="text"
+                                inputMode="decimal"
+                                value={rawTotal}
+                                placeholder={qty > 0 && lineSatang ? satangToBahtInput(lineSatang) : "เช่น 1450"}
+                                onChange={(e) => setPerUnitTotal(item.id, e.target.value)}
+                              />
+                            </label>
+                            <label>
+                              <span
+                                style={{
+                                  display: "flex",
+                                  justifyContent: "space-between",
+                                  alignItems: "center",
+                                  gap: "6px",
+                                }}
+                              >
+                                <span>ราคาต่อ{item.purchaseUnit} (บาท)</span>
+                                {hasDefaultPrice && (
+                                  <button
+                                    type="button"
+                                    className="link-button"
+                                    style={{ fontSize: "11px" }}
+                                    onClick={() => {
+                                      setPerUnitPrice(item.id, item.unitPrice);
+                                      toggleEditPerUnitPrice(item.id);
+                                    }}
+                                  >
+                                    <RotateCcw size={11} />{" "}
+                                    {isPriceModified ? `คืนค่าเดิม (฿${item.unitPrice})` : "ล็อกราคาเดิม"}
+                                  </button>
+                                )}
+                              </span>
+                              <input
+                                type="text"
+                                inputMode="decimal"
+                                value={rawPrice}
+                                placeholder="หารอัตโนมัติ"
+                                onChange={(e) => setPerUnitPrice(item.id, e.target.value)}
+                              />
+                            </label>
+                          </div>
                         )}
                       </div>
                       <p className="restock-line">
                         {lineSatang !== null ? (
                           <>
-                            {qty.toLocaleString("th-TH")} {item.purchaseUnit} ×{" "}
-                            {formatBaht(priceSatang!)} = <strong>{formatBaht(lineSatang)}</strong> · ≈{" "}
+                            ซื้อ {qty.toLocaleString("th-TH")} {item.purchaseUnit} (≈{" "}
                             {Math.round(qty * item.unitsPerPurchaseUnit).toLocaleString("th-TH")}{" "}
-                            {item.baseUnit}
+                            {item.baseUnit}) · จ่ายรวม <strong>{formatBaht(lineSatang)}</strong> · เฉลี่ย{" "}
+                            {formatBaht(priceSatang!)}/{item.purchaseUnit} (ตก{item.baseUnit}ละ{" "}
+                            <strong>
+                              {formatUnitCost(priceSatang! / item.unitsPerPurchaseUnit)}
+                            </strong>
+                            )
                           </>
                         ) : qty > 0 ? (
-                          `กรอกราคาต่อ${item.purchaseUnit}`
+                          `กรอกราคารวมที่จ่าย หรือราคาต่อ${item.purchaseUnit}`
                         ) : (
                           "กด + เลือกจำนวนที่ซื้อ"
                         )}

@@ -89,9 +89,11 @@ function revalidateExpenses() {
   invalidateQueryCache("menus");
   invalidateQueryCache("pooled_rate");
   invalidateQueryCache("all_time");
+  invalidateQueryCache("stock_balances");
   revalidatePath("/expenses");
   revalidatePath("/expenses/import-slips");
   revalidatePath("/ingredients");
+  revalidatePath("/inventory");
   revalidatePath("/menus");
   revalidatePath("/sales");
   revalidatePath("/sales/new");
@@ -169,6 +171,7 @@ async function deleteExpensesByIds(
   const affectedPackagingItemIds = new Set<string>();
   const affectedPerUnitIngMap = new Map<string, number>();
   const receiptPathsToCheck = new Set<string>();
+  const deletedPurchaseIds = new Set<string>();
 
   // 1. Clean up linked packaging_purchases rows by expense_id in batch
   const { data: linkedPacks } = await supabase
@@ -179,6 +182,7 @@ async function deleteExpensesByIds(
   const handledExpenseIdsForPack = new Set<string>();
   if (linkedPacks && linkedPacks.length > 0) {
     for (const p of linkedPacks) {
+      deletedPurchaseIds.add(String((p as { id: unknown }).id));
       affectedPackagingItemIds.add(String((p as { packaging_item_id: unknown }).packaging_item_id));
       if ((p as { expense_id?: unknown }).expense_id) {
         handledExpenseIdsForPack.add(String((p as { expense_id: unknown }).expense_id));
@@ -206,6 +210,7 @@ async function deleteExpensesByIds(
         (p) => matchesPurchaseShop({ vendor: (p.vendor as string | null) ?? null }, expShopId),
       );
       if (matchedPack) {
+        deletedPurchaseIds.add(String(matchedPack.id));
         affectedPackagingItemIds.add(String(matchedPack.packaging_item_id));
         await supabase.from("packaging_purchases").delete().eq("id", String(matchedPack.id));
       }
@@ -232,6 +237,7 @@ async function deleteExpensesByIds(
 
       if (!linkedIngErr && linkedIngPurchases && linkedIngPurchases.length > 0) {
         for (const p of linkedIngPurchases as Array<{ id: unknown; ingredient_id: unknown; expense_id?: unknown }>) {
+          deletedPurchaseIds.add(String(p.id));
           if (p.expense_id) {
             handledExpenseIdsForIng.add(String(p.expense_id));
           }
@@ -330,6 +336,8 @@ async function deleteExpensesByIds(
         }
 
         if (targetPurchaseId && targetIng) {
+
+          deletedPurchaseIds.add(targetPurchaseId);
           await supabase.from("ingredient_purchases").delete().eq("id", targetPurchaseId);
           if (String(targetIng.costing) === "per_unit") {
             affectedPerUnitIngMap.set(
@@ -343,6 +351,34 @@ async function deleteExpensesByIds(
   }
 
   // 3. Delete all selected expense rows in one query
+  // 3b. Reverse any purchase_in stock movements linked to deleted purchases
+  if (deletedPurchaseIds.size > 0 && typeof (supabase as unknown as { rpc?: unknown }).rpc === "function") {
+    try {
+      const { data: stockMovs, error: movErr } = await supabase
+        .from("stock_movements")
+        .select("id")
+        .eq("owner_id", ownerId)
+        .eq("reference_type", "purchase")
+        .eq("movement_type", "purchase_in")
+        .is("reversal_of_id", null)
+        .in("reference_id", Array.from(deletedPurchaseIds));
+      if (!movErr && Array.isArray(stockMovs) && stockMovs.length > 0) {
+        for (const m of stockMovs as Array<{ id?: unknown }>) {
+          if (!m.id) continue;
+          try {
+            await supabase.rpc("reverse_stock_movement", {
+              p_movement_id: String(m.id),
+              p_reason: "ลบหรือแก้ไขรายการซื้อ/ค่าใช้จ่าย",
+            });
+          } catch {
+            // Already reversed or unavailable
+          }
+        }
+      }
+    } catch {
+      // Ignore gracefully when stock tables/RPC are not yet installed
+    }
+  }
   const { error } = await supabase.from("expenses").delete().in("id", uniqueIds);
   if (error) dbError(error);
 
@@ -612,6 +648,7 @@ export async function updateExpenseAction(payload: UpdateExpensePayload): Promis
         }
 
         if (targetPurchaseId && targetIng) {
+
           await supabase
             .from("ingredient_purchases")
             .update({

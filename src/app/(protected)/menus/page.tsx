@@ -57,6 +57,8 @@ function RecipeEditor({
       key: `ing_${i.id}`,
       name: i.name,
       unit: i.baseUnit,
+      purchaseUnit: i.purchaseUnit,
+      unitsPerPurchaseUnit: i.unitsPerPurchaseUnit,
       unitCost: i.costing === "per_unit" ? i.unitCost : 0,
       quantity: qty.get(`ing_${i.id}`) ?? 0,
       costing: i.costing,
@@ -79,7 +81,9 @@ function RecipeEditor({
 
   return <details className="menu-details" open={items.length === 0 && rows.length > 0}>
     <summary>
-      สูตรต่อ{serveUnit} {counted ? `(${counted} รายการ · ${formatBaht(menu.cost)})` : "(ยังไม่มี)"}
+      สูตรต่อ{serveUnit}
+      {(menu.recipeYield ?? 1) > 1 ? ` (1 สูตร = ${(menu.recipeYield ?? 1).toLocaleString("th-TH")} ${serveUnit})` : ""}
+      {counted ? ` (${counted} รายการ · ${formatBaht(menu.cost)})` : " (ยังไม่มี)"}
     </summary>
     {rows.length
       ? <RecipeEditorForm
