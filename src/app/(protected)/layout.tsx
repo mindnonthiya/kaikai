@@ -1,4 +1,5 @@
 import { AppShell } from "@/components/app-shell";
+import { fetchLocations } from "@/lib/data/inventory-queries";
 import { fetchProfile, fetchShops } from "@/lib/data/queries";
 import { hasSupabaseEnv } from "@/lib/env";
 
@@ -6,7 +7,17 @@ import { hasSupabaseEnv } from "@/lib/env";
 export const dynamic = "force-dynamic";
 
 export default async function ProtectedLayout({ children }: { children: React.ReactNode }) {
-  const [profile, shopsData] = await Promise.all([fetchProfile(), fetchShops()]);
+  const [profile, shopsData, locationsData] = await Promise.all([
+    fetchProfile(),
+    fetchShops(),
+    fetchLocations(),
+  ]);
+  const activeLoc = locationsData.locations.find((l) => l.shopId === locationsData.activeShopId);
+  const showStockNav = Boolean(activeLoc?.stockTrackingEnabled);
+  const showTransfersNav =
+    locationsData.locations.length > 1 &&
+    (showStockNav || locationsData.locations.some((l) => l.stockTrackingEnabled || l.canSupplyOthers));
+
   return (
     <AppShell
       demoMode={!hasSupabaseEnv}
@@ -15,6 +26,8 @@ export default async function ProtectedLayout({ children }: { children: React.Re
       avatarUrl={profile.avatarUrl}
       activeShopId={shopsData.activeShopId}
       shops={shopsData.shops}
+      showStockNav={showStockNav}
+      showTransfersNav={showTransfersNav}
     >
       {children}
     </AppShell>

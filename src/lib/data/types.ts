@@ -113,9 +113,12 @@ export type IngredientRecord = {
   purchaseUnit: string;
   /** Recipe units per purchase unit, e.g. 1000 กรัม per กก. or 27 pieces per กก. */
   unitsPerPurchaseUnit: number;
-  /** true = unitsPerPurchaseUnit is learned from sales between purchases. */
+  /** true = observes sales vs purchases to propose yield updates (never overwrites automatically). */
   yieldAuto: boolean;
   yieldUpdatedAt: string | null;
+  /** Optional sales-based observed yield suggestion (per purchase unit), awaiting user confirmation. */
+  observedYieldPerPurchaseUnit?: number | null;
+  observedYieldUpdatedAt?: string | null;
   /** Satang per purchase unit (weighted, last 30 days); may be fractional. */
   pricePerPurchaseUnit: number;
   /** Satang per recipe unit; may be fractional (e.g. 4.5 ฿ per piece = 450, or 0.045 ฿ per gram = 4.5). */

@@ -23,10 +23,12 @@ async function assertSaleInActiveShop(supabase: SupabaseClient, saleId: string, 
 /** Invalidates server-side sales & pooled-rate cache after client-side RPC sale creation. */
 export async function revalidateSalesAction(): Promise<void> {
   invalidateQueryCache("pooled_rate");
+  invalidateQueryCache("stock_balances");
   invalidateQueryCache("sales_win");
   invalidateQueryCache("sales_superset");
   invalidateQueryCache("all_time");
   revalidatePath("/sales");
+  revalidatePath("/inventory");
   revalidatePath("/dashboard");
   revalidatePath("/reports");
   revalidatePath("/bank-check");
@@ -66,12 +68,23 @@ export async function cancelSale(form: FormData): Promise<ActionState> {
     }
     await supabase.from("payments").update({ reference_number: null }).eq("sale_id", saleId);
 
+    // Reverse any sale_out stock movements if auto-deduct was enabled (no-op when stock tracking is off)
+    if (typeof (supabase as unknown as { rpc?: unknown }).rpc === "function") {
+      try {
+        await supabase.rpc("cancel_sale_stock_reversal", { p_sale_id: saleId });
+      } catch {
+        // Ignore gracefully if migration 202611200005 is not yet installed
+      }
+    }
+
     await supabase.from("audit_logs").insert({ owner_id: user.id, entity_type: "sale", entity_id: saleId, action: "cancelled", new_data: { cancelled_at: now } });
     invalidateQueryCache("pooled_rate");
+    invalidateQueryCache("stock_balances");
     invalidateQueryCache("sales_win");
     invalidateQueryCache("sales_superset");
   invalidateQueryCache("all_time");
     revalidatePath("/sales");
+    revalidatePath("/inventory");
     revalidatePath("/dashboard");
     revalidatePath("/reports");
     revalidatePath("/bank-check");
@@ -95,6 +108,7 @@ export async function markSalePaidByTransfer(form: FormData): Promise<ActionStat
     invalidateQueryCache("sales_superset");
     invalidateQueryCache("all_time");
     revalidatePath("/sales");
+    revalidatePath("/inventory");
     revalidatePath("/dashboard");
     revalidatePath("/reports");
     revalidatePath("/bank-check");
@@ -160,6 +174,7 @@ export async function markSalePaid(form: FormData): Promise<ActionState> {
     invalidateQueryCache("sales_superset");
   invalidateQueryCache("all_time");
     revalidatePath("/sales");
+    revalidatePath("/inventory");
     revalidatePath("/dashboard");
     revalidatePath("/reports");
     revalidatePath("/bank-check");

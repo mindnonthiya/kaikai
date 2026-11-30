@@ -2,6 +2,7 @@
 import { customerAmountDue } from "@/lib/money";
 import { countsAsRevenue } from "@/lib/analytics";
 import type { ExpenseRecord, SaleRecord } from "@/lib/data/types";
+import type { StockTransferSettlementRecord } from "@/lib/data/inventory-types";
 
 export type BankLine = {
   id: string;
@@ -12,7 +13,7 @@ export type BankLine = {
   label: string;
   detail: string;
   amount: number;
-  source: "sale" | "expense";
+  source: "sale" | "expense" | "transfer_settlement";
   sourceId: string;
 };
 
@@ -30,7 +31,15 @@ export type BankCheck = {
   notViaBank: BankLine[];
 };
 
-export function buildBankCheck(sales: SaleRecord[], expenses: ExpenseRecord[]): BankCheck {
+export function buildBankCheck(
+  sales: SaleRecord[],
+  expenses: ExpenseRecord[],
+  options?: {
+    activeShopId?: string;
+    settlements?: StockTransferSettlementRecord[];
+    shopNames?: Map<string, string>;
+  },
+): BankCheck {
   const incoming: BankLine[] = [];
   const notViaBank: BankLine[] = [];
   const outstanding: OutstandingSale[] = [];
@@ -59,6 +68,37 @@ export function buildBankCheck(sales: SaleRecord[], expenses: ExpenseRecord[]): 
     // Expenses without a method come from purchase records and were paid by transfer.
     if ((e.paymentMethod ?? "transfer") === "transfer") outgoing.push(line);
     else notViaBank.push({ ...line, detail: `บันทึกเป็น${e.paymentMethod === "cash" ? "เงินสด" : "อื่น ๆ"} · ${line.detail}` });
+  }
+
+  // Real-money inter-location settlements (NOT revenue, NOT operating expense; bank flow only)
+  const activeShopId = options?.activeShopId;
+  const shopNames = options?.shopNames;
+  for (const st of options?.settlements ?? []) {
+    if (!activeShopId) continue;
+    const isPayer = st.payerShopId === activeShopId;
+    const isReceiver = st.receiverShopId === activeShopId;
+    if (!isPayer && !isReceiver) continue;
+
+    const counterpartyId = isPayer ? st.receiverShopId : st.payerShopId;
+    const counterpartyName = shopNames?.get(counterpartyId) ?? counterpartyId;
+    const line: BankLine = {
+      id: `ts:${st.id}:${isPayer ? "out" : "in"}`,
+      direction: isPayer ? "out" : "in",
+      at: st.paidAt,
+      hasTime: true,
+      label: isPayer ? `เคลียร์ยอดโอนสินค้า → ${counterpartyName}` : `รับเคลียร์ยอดโอนสินค้า ← ${counterpartyName}`,
+      detail: isPayer ? "ชำระค่าโอนสินค้าระหว่างสถานที่ (ไม่ใช่ค่าใช้จ่ายดำเนินงาน)" : "รับชำระค่าโอนสินค้าระหว่างสถานที่ (ไม่ใช่ยอดขาย)",
+      amount: st.amountSatang,
+      source: "transfer_settlement",
+      sourceId: st.transferId,
+    };
+
+    if (st.method === "transfer") {
+      if (isPayer) outgoing.push(line);
+      else incoming.push(line);
+    } else {
+      notViaBank.push({ ...line, detail: `เงินสด · ${line.detail}` });
+    }
   }
 
   incoming.sort((a, b) => a.at.localeCompare(b.at));

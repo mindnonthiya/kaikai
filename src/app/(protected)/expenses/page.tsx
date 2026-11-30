@@ -1,16 +1,17 @@
 import Link from "next/link";
-import { UploadCloud, WalletCards } from "lucide-react";
+import { ArrowLeftRight, UploadCloud, WalletCards } from "lucide-react";
 import { PageTitle } from "@/components/page-title";
 import { StatCard } from "@/components/stat-card";
 import { RangeTabs } from "@/components/range-tabs";
 import { ExpenseFormWithSlip } from "@/components/expense-form-with-slip";
 import { ExpenseTable } from "@/components/expense-table";
 import { isOperatingExpense } from "@/lib/analytics";
+import { fetchLocations, fetchStockTransfers } from "@/lib/data/inventory-queries";
 import { fetchPurchaseCatalog } from "@/lib/data/purchase-options";
 import { fetchExpenses, fetchSaleSettings } from "@/lib/data/queries";
 import { FUEL_CATEGORY } from "@/lib/data/types";
 import { formatBaht } from "@/lib/money";
-import { bangkokDayKey, parseRange, resolveRange } from "@/lib/time";
+import { bangkokDayKey, formatThaiShortDate, parseRange, resolveRange } from "@/lib/time";
 
 const RANGES = ["today", "7d", "month", "last-month", "all"] as const;
 const CATEGORIES = [FUEL_CATEGORY, "ค่าแก๊ส", "ค่าไฟ", "ค่าน้ำ", "บรรจุภัณฑ์", "วัตถุดิบ", "ค่าเช่า", "ค่าแรง", "การตลาด", "อุปกรณ์", "อื่น ๆ"];
@@ -21,10 +22,22 @@ export default async function ExpensesPage({ searchParams }: { searchParams: Pro
   const q = (params.q ?? "").trim();
   const saleSettings = await fetchSaleSettings();
   const range = resolveRange(key, new Date(), saleSettings.dayStartHour);
-  const [all, catalog] = await Promise.all([
+  const [all, catalog, locationsData] = await Promise.all([
     fetchExpenses(range.start, range.end),
     fetchPurchaseCatalog(),
+    fetchLocations(),
   ]);
+  const receivedInternalTransfers =
+    locationsData.locations.length > 1
+      ? (await fetchStockTransfers({ locationShopId: locationsData.activeShopId, start: range.start, end: range.end })).filter(
+          (t) =>
+            t.transferType === "internal" &&
+            t.toShopId === locationsData.activeShopId &&
+            (t.status === "received" || t.status === "partially_received"),
+        )
+      : [];
+  const internalTransferTotal = receivedInternalTransfers.reduce((sum, t) => sum + t.carryingCostTotalSatang, 0);
+  const locNames = new Map(locationsData.locations.map((l) => [l.shopId, l.name]));
   const needle = q.toLowerCase();
   const expenses = needle ? all.filter((e) => [e.description, e.category, e.payee ?? ""].some((v) => v.toLowerCase().includes(needle))) : all;
   const total = expenses.reduce((s, e) => s + e.amount, 0);
@@ -90,5 +103,30 @@ export default async function ExpensesPage({ searchParams }: { searchParams: Pro
         maxDate={maxDate}
       />
     </section>
+
+    {receivedInternalTransfers.length > 0 && (
+      <section className="panel table-panel spaced">
+        <div className="table-title">
+          <h2><ArrowLeftRight size={17} aria-hidden="true" /> ต้นทุนรับโอนภายใน ({formatBaht(internalTransferTotal)})</h2>
+          <Link href="/transfers" className="link-button">ดูรายการโอนทั้งหมด</Link>
+        </div>
+        <table className="data-table">
+          <thead>
+            <tr><th>วันที่</th><th>เลขที่โอน</th><th>จากสถานที่</th><th className="num">มูลค่าต้นทุนสินค้า</th></tr>
+          </thead>
+          <tbody>
+            {receivedInternalTransfers.map((t) => (
+              <tr key={t.id}>
+                <td>{formatThaiShortDate(t.receivedAt ?? t.createdAt)}</td>
+                <td><strong>#{t.transferNumber}</strong></td>
+                <td>{locNames.get(t.fromShopId) ?? t.fromShopId}</td>
+                <td className="num"><strong>{formatBaht(t.carryingCostTotalSatang)}</strong></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <p className="table-footnote">แสดงเพื่อตรวจสอบต้นทุนสินค้าที่รับโอนภายในเท่านั้น ไม่นับเป็นค่าใช้จ่ายดำเนินงานและไม่เข้ายอดโอนออกธนาคาร</p>
+      </section>
+    )}
   </>;
 }

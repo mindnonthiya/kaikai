@@ -7,8 +7,9 @@ import { IngredientPurchaseTable } from "@/components/ingredient-purchase-table"
 import { PackPriceFields } from "@/components/pack-price-fields";
 import { PackagingRestockTable, type RestockItem } from "@/components/packaging-restock-table";
 import { PurchaseSlipAttachment } from "@/components/purchase-slip-attachment";
-import { createIngredient, createPackaging, deleteIngredient, deletePackaging, recordIngredientPurchases, restockPackaging, toggleIngredientActive, togglePackagingActive, updateIngredient, updatePackaging } from "@/app/actions/ingredients";
+import { applyObservedYield, createIngredient, createPackaging, deleteIngredient, deletePackaging, dismissObservedYield, recordIngredientPurchases, restockPackaging, toggleIngredientActive, togglePackagingActive, updateIngredient, updatePackaging } from "@/app/actions/ingredients";
 import { formatPercentBps } from "@/lib/analytics";
+import { isPhysicalUnitConversion } from "@/lib/inventory-math";
 import { resolvePackagingDefaultPack } from "@/lib/data/purchase-options";
 import { fetchIngredients, fetchLatestPurchases, fetchPackaging, fetchPackagingDefaults, fetchPackagingPurchases, fetchPooledRate, fetchRecentPurchases, fetchRecipeItems, fetchSaleSettings, fetchShops } from "@/lib/data/queries";
 import type { PackagingPurchaseRecord } from "@/lib/data/types";
@@ -202,6 +203,7 @@ export default async function IngredientsPage({ searchParams }: { searchParams: 
               {ingredients.map((i) => {
                 const last = latest.get(i.id);
                 const perPiece = i.costing === "per_unit";
+                const pooledInfo = !perPiece ? pooledRate.byIngredient?.[i.id] : undefined;
                 const usedInMenus = menusPerIngredient.get(i.id)?.size ?? 0;
                 const deleteConfirmNotes = [
                   usedInMenus > 0 ? `ผูกอยู่ในสูตร ${usedInMenus} เมนู (ระบบจะถอดออกจากสูตรและคำนวณต้นทุนเมนูใหม่ให้อัตโนมัติ)` : null,
@@ -209,18 +211,72 @@ export default async function IngredientsPage({ searchParams }: { searchParams: 
                   catalogSharedWithOtherShops ? "รายการนี้อยู่ในคลังร่วม การลบจะกระทบทุกสาขาที่เชื่อมคลังนี้" : null,
                 ].filter(Boolean).join(" · ");
 
+                const hasYieldSuggestion =
+                  perPiece &&
+                  !isPhysicalUnitConversion(i.purchaseUnit, i.baseUnit) &&
+                  typeof i.observedYieldPerPurchaseUnit === "number" &&
+                  i.observedYieldPerPurchaseUnit > 0 &&
+                  Math.abs(i.observedYieldPerPurchaseUnit - i.unitsPerPurchaseUnit) >= 0.1;
+
                 return <tr key={i.id} className={!i.isActive ? "row-muted" : undefined}>
                   <td>
                     <strong>{i.name}</strong>
                     {!i.isActive && <> <span className="status muted">ซ่อนอยู่</span></>}
                     {usedInMenus > 0 && <><br /><small className="muted">ใช้ใน {usedInMenus} เมนู</small></>}
+                    {hasYieldSuggestion && (
+                      <div
+                        style={{
+                          marginTop: 6,
+                          padding: "6px 8px",
+                          borderRadius: 8,
+                          background: "var(--amber-soft, #fff2d9)",
+                          color: "var(--amber, #a76312)",
+                          fontSize: "0.75rem",
+                          maxWidth: 280,
+                        }}
+                      >
+                        <div>
+                          ช่วงล่าสุดพบว่า 1 {i.purchaseUnit} ทำได้เฉลี่ยประมาณ{" "}
+                          <strong>{i.observedYieldPerPurchaseUnit!.toLocaleString("th-TH")} {i.baseUnit}</strong>{" "}
+                          จากค่าที่ตั้งไว้ {i.unitsPerPurchaseUnit.toLocaleString("th-TH")} {i.baseUnit} ต้องการปรับค่าประมาณหรือไม่?
+                        </div>
+                        <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                          <ActionButton
+                            action={applyObservedYield}
+                            fields={{ id: i.id }}
+                            label="ปรับค่าประมาณ"
+                            className="link-button"
+                          />
+                          <ActionButton
+                            action={dismissObservedYield}
+                            fields={{ id: i.id }}
+                            label="คงค่าเดิม"
+                            className="link-button"
+                          />
+                        </div>
+                      </div>
+                    )}
                   </td>
                   <td><span className={`status ${perPiece ? "success" : "muted"}`}>{perPiece ? `ระบุในสูตร (${i.baseUnit})` : "คิดเป็น %"}</span></td>
                   <td className="num">{perPiece
                     ? <>{i.pricePerPurchaseUnit ? `${formatUnitCost(i.pricePerPurchaseUnit)}/${i.purchaseUnit}` : "—"}<br />
-                        <small className="muted">1 {i.purchaseUnit} = {i.unitsPerPurchaseUnit.toLocaleString("th-TH")} {i.baseUnit} · {i.yieldAuto ? "ปรับอัตโนมัติ" : "คงที่"}{i.yieldUpdatedAt ? ` · ปรับ ${formatThaiShortDate(i.yieldUpdatedAt)}` : ""}</small></>
-                    : <small className="muted">รวมใน %</small>}</td>
-                  <td className="num"><strong>{perPiece && i.unitCost ? `${formatUnitCost(i.unitCost)}/${i.baseUnit}` : "—"}</strong></td>
+                        <small className="muted">1 {i.purchaseUnit} = {i.unitsPerPurchaseUnit.toLocaleString("th-TH")} {i.baseUnit} · {i.yieldAuto && !isPhysicalUnitConversion(i.purchaseUnit, i.baseUnit) ? "ติดตามผลผลิต" : "คงที่"}{i.yieldUpdatedAt ? ` · ปรับ ${formatThaiShortDate(i.yieldUpdatedAt)}` : ""}</small></>
+                    : pooledInfo && pooledInfo.purchasesSatang > 0
+                      ? <>{formatBaht(pooledInfo.purchasesSatang)}<br /><small className="muted">ยอดซื้อในรอบคำนวณ ({formatPercentBps(pooledInfo.shareBps)} ของกลุ่ม %)</small></>
+                      : <small className="muted">รวมใน %</small>}</td>
+                  <td className="num">
+                    {perPiece ? (
+                      <strong>{i.unitCost ? `${formatUnitCost(i.unitCost)}/${i.baseUnit}` : "—"}</strong>
+                    ) : pooledInfo && pooledInfo.purchasesSatang > 0 ? (
+                      <>
+                        <strong>{formatPercentBps(pooledInfo.bps)}</strong>
+                        <br />
+                        <small className="muted">ของยอดขายอาหาร</small>
+                      </>
+                    ) : (
+                      <small className="muted">รอลงบิลซื้อ</small>
+                    )}
+                  </td>
                   <td>
                     {last
                       ? <>{formatThaiShortDate(last.purchasedAt)}<br /><small className="muted">{formatBaht(last.price)}{last.quantity ? ` · ${last.quantity.toLocaleString("th-TH")} ${i.purchaseUnit}` : ""}</small></>
@@ -232,12 +288,20 @@ export default async function IngredientsPage({ searchParams }: { searchParams: 
                     <ActionForm action={updateIngredient} submitLabel="บันทึก" className="form-grid compact" resetOnSuccess={false}>
                       <input type="hidden" name="id" value={i.id} />
                       <label>ชื่อ<input name="name" defaultValue={i.name} maxLength={120} required /></label>
+                      <label>วิธีคิดต้นทุน
+                        <select name="costing" defaultValue={i.costing}>
+                          <option value="per_unit">ระบุในสูตร (หารตามกรัม / มล. / เสิร์ฟ / ชิ้น)</option>
+                          <option value="pooled">คิดเป็น % ของยอดขายอัตโนมัติ</option>
+                        </select>
+                      </label>
                       {perPiece && <>
                         <label>หน่วยที่ซื้อ<input name="purchase_unit" defaultValue={i.purchaseUnit} maxLength={30} required /></label>
                         <label>หน่วยที่ใช้ในสูตร<input name="base_unit" defaultValue={i.baseUnit} maxLength={30} required /></label>
                         <label>จำนวน {i.baseUnit} ต่อ 1 {i.purchaseUnit}<input name="units_per_purchase_unit" inputMode="decimal" defaultValue={trimZeros(i.unitsPerPurchaseUnit)} required /></label>
                         <label>ราคาต่อ 1 {i.purchaseUnit} (บาท)<input name="price_per_purchase_unit" inputMode="decimal" defaultValue={bahtInput(i.pricePerPurchaseUnit)} placeholder="เช่น 120" /></label>
-                        <label className="check-label"><input type="checkbox" name="yield_auto" value="true" defaultChecked={i.yieldAuto} /> ปรับอัตโนมัติจากยอดขาย</label>
+                        <label>หรือหารจากจำนวนที่ซื้อ ({i.purchaseUnit})<input name="bulk_buy_qty" inputMode="decimal" placeholder="เช่น 5" /></label>
+                        <label>ราคารวมที่ซื้อ (บาท)<input name="bulk_total_price" inputMode="decimal" placeholder="เช่น 1450" /></label>
+                        <label className="check-label"><input type="checkbox" name="yield_auto" value="true" defaultChecked={i.yieldAuto} /> เสนอค่าผลผลิตประมาณจากยอดขาย (ยืนยันก่อนปรับ)</label>
                       </>}
                     </ActionForm>
                     <div className="row-actions" style={{ marginTop: 8, display: "flex", gap: 8, flexWrap: "wrap" }}>

@@ -407,6 +407,7 @@ export function LoyaltyRewardsHub({
           onChangeLiffIdDraft={setLiffIdDraft}
           liffEndpointUrl={liffEndpointUrl}
           webhookUrl={webhookUrl}
+          cardPreviewUrl={cardPreviewUrl}
           copiedKey={copiedKey}
           isPending={isPending}
           onCopyText={handleCopyText}

@@ -628,10 +628,19 @@ export function SaleComposer({ menus, packaging, defaultDeliveryFee, deliveryFee
           : ` · (${couponRes.message ?? "ตัดสิทธิ์คูปองไม่สำเร็จ"})`;
       }
 
+      const stockWarningsRaw = (data as { stock_warnings?: Array<{ item_name?: string }> })?.stock_warnings;
+      const stockWarningNames = Array.isArray(stockWarningsRaw)
+        ? stockWarningsRaw.map((w) => w.item_name).filter((n): n is string => Boolean(n))
+        : [];
+      const stockWarningSuffix =
+        stockWarningNames.length > 0
+          ? ` · แจ้งเตือนสต็อกติดลบ: ${stockWarningNames.slice(0, 3).join(", ")}${stockWarningNames.length > 3 ? ` (+${stockWarningNames.length - 3})` : ""}`
+          : "";
+
       await revalidateSalesAction();
       setResult({
         ok: true,
-        text: `บันทึกแล้ว · ยอด ${formatBaht(Number((data as { net_revenue_satang: number }).net_revenue_satang))} · กำไรขั้นต้น ${formatBaht(Number((data as { gross_profit_satang: number }).gross_profit_satang))}${couponSuffix}`,
+        text: `บันทึกแล้ว · ยอด ${formatBaht(Number((data as { net_revenue_satang: number }).net_revenue_satang))} · กำไรขั้นต้น ${formatBaht(Number((data as { gross_profit_satang: number }).gross_profit_satang))}${couponSuffix}${stockWarningSuffix}`,
         saleId,
       });
       resetForm();

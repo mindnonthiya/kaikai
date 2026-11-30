@@ -11,6 +11,7 @@ import {
   pooledIngredientBps,
   summarize,
 } from "@/lib/analytics";
+import { resolveEffectiveRecipeYield } from "@/lib/inventory-math";
 import { hasSupabaseEnv } from "@/lib/env";
 import { SCHEMA_OUTDATED_CODES, SCHEMA_OUTDATED_MESSAGE } from "@/lib/server-action";
 import {
@@ -161,8 +162,11 @@ export const getActiveShopState = cache(async (): Promise<{ shopId: string; inve
 /** Reads the active shop ID from the request cookie (verified against the signed-in user's shop registry). */
 export const getActiveShopId = cache(async (): Promise<string> => (await getActiveShopState()).shopId);
 
-/** Reads the shop ID whose ingredients & packaging catalog the active shop uses. */
+/** Reads the shop ID whose ingredients & packaging catalog the active shop uses (Catalog Owner, NOT stock location). */
 export const getActiveInventoryShopId = cache(async (): Promise<string> => (await getActiveShopState()).inventoryShopId);
+
+/** Preferred semantic alias for Catalog Owner ID (distinct from Stock Location). */
+export const getActiveCatalogShopId = getActiveInventoryShopId;
 
 /** Cache the user ID + active shop ID for the lifetime of a single request to isolate caches per shop */
 export const getRequestUserId = cache(async (): Promise<string> => {
@@ -503,7 +507,8 @@ export const fetchPackagingDefaults = cache(async (): Promise<Map<string, Packag
 });
 
 export function mapMenu(row: Row, yieldOverride?: number): MenuRecord {
-  const rawYield = yieldOverride ?? num(row.recipe_yield);
+  const colYield = row.recipe_yield === undefined || row.recipe_yield === null ? null : num(row.recipe_yield);
+  const resolvedYield = resolveEffectiveRecipeYield(colYield, yieldOverride);
   return {
     id: str(row.id),
     name: stripShopPrefix(str(row.name)),
@@ -512,10 +517,27 @@ export function mapMenu(row: Row, yieldOverride?: number): MenuRecord {
     price: num(row.selling_price_satang),
     packagingCost: num(row.packaging_cost_satang),
     cost: num(row.current_cost_satang),
-    recipeYield: Number.isFinite(rawYield) && rawYield > 0 ? rawYield : 1,
+    recipeYield: resolvedYield,
     isAvailable: Boolean(row.is_available),
     costCalculatedAt: strOrNull(row.cost_calculated_at),
   };
+}
+
+let cachedHasMenuYieldColumn: boolean | null = null;
+let cachedHasObservedYieldColumns: boolean | null = null;
+
+function isMissingColumnError(err: unknown, columnNames: string[]): boolean {
+  const msg =
+    err instanceof QueryError
+      ? `${err.originalMessage ?? ""} ${err.message}`
+      : err instanceof Error
+      ? err.message
+      : String(err ?? "");
+  const code = err instanceof QueryError ? err.code : undefined;
+  return (
+    (code === "42703" || code === "PGRST204" || msg.includes("does not exist")) &&
+    columnNames.some((col) => msg.includes(col))
+  );
 }
 
 export const fetchMenus = cache(async (): Promise<MenuRecord[]> => {
@@ -526,18 +548,37 @@ export const fetchMenus = cache(async (): Promise<MenuRecord[]> => {
   if (cached) return cached;
 
   const supabase = await createClient();
-  const [data, menuYields] = await Promise.all([
+  const queryMenus = (cols: string) =>
     withScopeFallback(
       () =>
         fetchAll("เมนู", (from, to) =>
-          supabase.from("menus").select("id,name,category,image_path,selling_price_satang,packaging_cost_satang,current_cost_satang,is_available,cost_calculated_at")
+          supabase.from("menus").select(cols)
             .eq("shop_scope_id", shopId)
             .order("category", { ascending: false }).order("selling_price_satang").order("name").range(from, to)),
       () =>
         fetchAll("เมนู", (from, to) =>
-          supabase.from("menus").select("id,name,category,image_path,selling_price_satang,packaging_cost_satang,current_cost_satang,is_available,cost_calculated_at")
+          supabase.from("menus").select(cols)
             .order("category", { ascending: false }).order("selling_price_satang").order("name").range(from, to)),
-    ),
+    );
+
+  const COLS_WITH_YIELD = "id,name,category,image_path,selling_price_satang,packaging_cost_satang,current_cost_satang,recipe_yield,is_available,cost_calculated_at";
+  const COLS_LEGACY = "id,name,category,image_path,selling_price_satang,packaging_cost_satang,current_cost_satang,is_available,cost_calculated_at";
+
+  const [data, menuYields] = await Promise.all([
+    (async () => {
+      if (cachedHasMenuYieldColumn === false) return queryMenus(COLS_LEGACY);
+      try {
+        const res = await queryMenus(COLS_WITH_YIELD);
+        cachedHasMenuYieldColumn = true;
+        return res;
+      } catch (err) {
+        if (isMissingColumnError(err, ["recipe_yield"])) {
+          cachedHasMenuYieldColumn = false;
+          return queryMenus(COLS_LEGACY);
+        }
+        throw err;
+      }
+    })(),
     fetchMenuYields(),
   ]);
   const res = data
@@ -548,31 +589,60 @@ export const fetchMenus = cache(async (): Promise<MenuRecord[]> => {
 
 export const fetchIngredients = cache(async (): Promise<IngredientRecord[]> => {
   if (!hasSupabaseEnv) return [];
-  const [userId, inventoryShopId] = await Promise.all([getRequestUserId(), getActiveInventoryShopId()]);
-  const cacheKey = `${userId}:ingredients:${inventoryShopId}`;
+  const [userId, catalogShopId] = await Promise.all([getRequestUserId(), getActiveCatalogShopId()]);
+  const cacheKey = `${userId}:ingredients:${catalogShopId}`;
   const cached = getCached<IngredientRecord[]>(cacheKey);
   if (cached) return cached;
 
   const supabase = await createClient();
-  const data = await withScopeFallback(
-    () =>
-      fetchAll("วัตถุดิบ", (from, to) =>
-        supabase.from("ingredients")
-          .select("id,name,category,costing,base_unit,purchase_unit,units_per_purchase_unit,yield_auto,yield_updated_at,price_per_purchase_unit_satang,weighted_unit_cost_satang,is_active")
-          .eq("catalog_scope_id", inventoryShopId)
-          .order("costing", { ascending: false }).order("name").range(from, to)),
-    () =>
-      fetchAll("วัตถุดิบ", (from, to) =>
-        supabase.from("ingredients")
-          .select("id,name,category,costing,base_unit,purchase_unit,units_per_purchase_unit,yield_auto,yield_updated_at,price_per_purchase_unit_satang,weighted_unit_cost_satang,is_active")
-          .order("costing", { ascending: false }).order("name").range(from, to)),
-  );
+  const ING_COLS_WITH_OBS =
+    "id,name,category,costing,base_unit,purchase_unit,units_per_purchase_unit,yield_auto,yield_updated_at,observed_yield_per_purchase_unit,observed_yield_updated_at,price_per_purchase_unit_satang,weighted_unit_cost_satang,is_active";
+  const ING_COLS_LEGACY =
+    "id,name,category,costing,base_unit,purchase_unit,units_per_purchase_unit,yield_auto,yield_updated_at,price_per_purchase_unit_satang,weighted_unit_cost_satang,is_active";
+
+  const queryIngredients = (cols: string) =>
+    withScopeFallback(
+      () =>
+        fetchAll("วัตถุดิบ", (from, to) =>
+          supabase.from("ingredients")
+            .select(cols)
+            .eq("catalog_scope_id", catalogShopId)
+            .order("costing", { ascending: false }).order("name").range(from, to)),
+      () =>
+        fetchAll("วัตถุดิบ", (from, to) =>
+          supabase.from("ingredients")
+            .select(cols)
+            .order("costing", { ascending: false }).order("name").range(from, to)),
+    );
+
+  let data: Row[];
+  if (cachedHasObservedYieldColumns === false) {
+    data = await queryIngredients(ING_COLS_LEGACY);
+  } else {
+    try {
+      data = await queryIngredients(ING_COLS_WITH_OBS);
+      cachedHasObservedYieldColumns = true;
+    } catch (err) {
+      if (isMissingColumnError(err, ["observed_yield_per_purchase_unit", "observed_yield_updated_at"])) {
+        cachedHasObservedYieldColumns = false;
+        data = await queryIngredients(ING_COLS_LEGACY);
+      } else {
+        throw err;
+      }
+    }
+  }
+
   const res = data
-    .filter((row) => matchesShopText(str(row.name), inventoryShopId))
+    .filter((row) => matchesShopText(str(row.name), catalogShopId))
     .map((row) => ({
       id: str(row.id), name: stripShopPrefix(str(row.name)), category: str(row.category), costing: (str(row.costing) || "per_unit") as IngredientCosting,
       baseUnit: str(row.base_unit), purchaseUnit: str(row.purchase_unit) || str(row.base_unit), unitsPerPurchaseUnit: num(row.units_per_purchase_unit) || 1,
       yieldAuto: Boolean(row.yield_auto), yieldUpdatedAt: strOrNull(row.yield_updated_at),
+      observedYieldPerPurchaseUnit:
+        row.observed_yield_per_purchase_unit === null || row.observed_yield_per_purchase_unit === undefined
+          ? null
+          : num(row.observed_yield_per_purchase_unit),
+      observedYieldUpdatedAt: strOrNull(row.observed_yield_updated_at),
       pricePerPurchaseUnit: num(row.price_per_purchase_unit_satang), unitCost: num(row.weighted_unit_cost_satang), isActive: Boolean(row.is_active),
     }));
   return setCached(cacheKey, res, 60_000);
@@ -867,7 +937,19 @@ export const fetchPricePresets = cache(async (): Promise<PricePreset[]> => {
   return setCached(cacheKey, res, 60_000);
 });
 
-export type PooledRate = ReturnType<typeof pooledIngredientBps> & { pooledPurchases: number; foodRevenue: number; historyDays: number; initialBps: number };
+export interface PooledIngredientShare {
+  purchasesSatang: number;
+  bps: number;
+  shareBps: number;
+}
+
+export type PooledRate = ReturnType<typeof pooledIngredientBps> & {
+  pooledPurchases: number;
+  foodRevenue: number;
+  historyDays: number;
+  initialBps: number;
+  byIngredient?: Record<string, PooledIngredientShare>;
+};
 
 /**
  * Other-ingredient rate for new orders: purchases of pooled ingredients ÷ food sales,
@@ -875,7 +957,7 @@ export type PooledRate = ReturnType<typeof pooledIngredientBps> & { pooledPurcha
  */
 export const fetchPooledRate = cache(async (settings?: SaleSettings): Promise<PooledRate> => {
   let initialBps = (settings ?? (await fetchSaleSettings())).initialPooledBps;
-  let empty = { pooledPurchases: 0, foodRevenue: 0, historyDays: 0, initialBps };
+  let empty = { pooledPurchases: 0, foodRevenue: 0, historyDays: 0, initialBps, byIngredient: {} as Record<string, PooledIngredientShare> };
   if (!hasSupabaseEnv) return { ...pooledIngredientBps(empty), ...empty };
 
   const [userId, inventoryShopId, shopsData] = await Promise.all([
@@ -915,7 +997,7 @@ export const fetchPooledRate = cache(async (settings?: SaleSettings): Promise<Po
     () =>
       fetchAll("การซื้อวัตถุดิบ", (from, to) =>
         supabase.from("ingredient_purchases")
-          .select("purchased_at,price_satang,vendor,ingredients!inner(name,costing,catalog_scope_id)")
+          .select("ingredient_id,purchased_at,price_satang,vendor,ingredients!inner(name,costing,catalog_scope_id)")
           .eq("ingredients.costing", "pooled")
           .eq("ingredients.catalog_scope_id", inventoryShopId)
           .lte("purchased_at", new Date(now).toISOString())
@@ -925,7 +1007,7 @@ export const fetchPooledRate = cache(async (settings?: SaleSettings): Promise<Po
     () =>
       fetchAll("การซื้อวัตถุดิบ", (from, to) =>
         supabase.from("ingredient_purchases")
-          .select("purchased_at,price_satang,vendor,ingredients!inner(name,costing)")
+          .select("ingredient_id,purchased_at,price_satang,vendor,ingredients!inner(name,costing)")
           .eq("ingredients.costing", "pooled")
           .lte("purchased_at", new Date(now).toISOString())
           .order("purchased_at", { ascending: true })
@@ -982,7 +1064,29 @@ export const fetchPooledRate = cache(async (settings?: SaleSettings): Promise<Po
     historyDays: Math.floor((now - start.getTime()) / DAY_MS),
     initialBps,
   };
-  const res = { ...pooledIngredientBps(input), ...input };
+  const computed = pooledIngredientBps(input);
+  const byIngredientSums = new Map<string, number>();
+  for (const r of windowPurchases) {
+    const ingId = str(r.ingredient_id);
+    if (!ingId) continue;
+    byIngredientSums.set(ingId, (byIngredientSums.get(ingId) ?? 0) + num(r.price_satang));
+  }
+  const byIngredient: Record<string, PooledIngredientShare> = {};
+  for (const [ingId, satang] of byIngredientSums.entries()) {
+    const shareBps = input.pooledPurchases > 0 ? Math.round((satang * 10_000) / input.pooledPurchases) : 0;
+    const itemBps =
+      input.foodRevenue > 0
+        ? Math.min(10_000, Math.round((satang * 10_000) / input.foodRevenue))
+        : input.pooledPurchases > 0
+          ? Math.round((satang * computed.bps) / input.pooledPurchases)
+          : 0;
+    byIngredient[ingId] = {
+      purchasesSatang: satang,
+      bps: itemBps,
+      shareBps,
+    };
+  }
+  const res: PooledRate = { ...computed, ...input, byIngredient };
   return setCached(cacheKey, res, 60_000);
 });
 

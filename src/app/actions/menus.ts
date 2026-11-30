@@ -6,6 +6,7 @@ import { MENU_YIELDS_SETTINGS_KEY, invalidateQueryCache } from "@/lib/data/queri
 import { ADDON_CATEGORY, DISH_CATEGORY, SERVICE_CATEGORY } from "@/lib/data/types";
 import { recalculateMenuCosts } from "@/lib/menu-cost";
 import { syncHistoricalCosts } from "@/lib/historical-cost-sync";
+import { resolveEffectiveRecipeYield } from "@/lib/inventory-math";
 import { encodeShopText, matchesShopText } from "@/lib/shop-scope";
 import { InputError, amountOrZero, dbError, id, money, oneOf, quantity, runAction, text } from "@/lib/server-action";
 
@@ -100,14 +101,18 @@ export async function saveMenu(form: FormData): Promise<ActionState> {
 
 /**
  * Saves a whole recipe at once from stepper fields `pack_<id>` (packaging) and `ing_<id>` (per-unit ingredients),
- * plus optional `recipe_yield` (how many servings/crepes/dishes this batch recipe makes; default 1).
+ * plus optional `recipe_yield` (how many servings/items this batch recipe produces; default 1).
+ * If `recipe_yield` is omitted or blank, the menu's existing `recipe_yield` is preserved (never reset to 1).
  * Only items present in the form are replaced; 0 removes the item from the recipe.
  */
 export async function saveMenuRecipe(form: FormData): Promise<ActionState> {
-  return runAction(async ({ supabase, user, shopId, inventoryShopId }) => {
+  return runAction(async ({ supabase, user, shopId, catalogShopId }) => {
     const menuId = id(form, "menu_id");
+    const hasYieldField = form.has("recipe_yield");
     const rawYieldStr = String(form.get("recipe_yield") ?? "").trim();
-    const recipeYield = rawYieldStr ? quantity(form, "recipe_yield", "จำนวนเสิร์ฟต่อสูตร")! : 1;
+    const parsedYieldInput = hasYieldField && rawYieldStr !== ""
+      ? quantity(form, "recipe_yield", "จำนวนผลผลิตต่อสูตร")!
+      : null;
 
     let { data: existingMenu } = await supabase.from("menus").select("id,name,recipe_yield").eq("id", menuId).maybeSingle();
     if (!existingMenu) {
@@ -142,7 +147,7 @@ export async function saveMenuRecipe(form: FormData): Promise<ActionState> {
       if (packReadErr) dbError(packReadErr);
       const validPackIds = new Set(
         ((packRows ?? []) as Row[])
-          .filter((r) => matchesShopText(String(r.name ?? ""), inventoryShopId))
+          .filter((r) => matchesShopText(String(r.name ?? ""), catalogShopId))
           .map((r) => String(r.id)),
       );
       if (packIds.some((pid) => !validPackIds.has(pid))) {
@@ -157,7 +162,7 @@ export async function saveMenuRecipe(form: FormData): Promise<ActionState> {
       if (ingReadErr) dbError(ingReadErr);
       const validIngIds = new Set(
         ((ingRows ?? []) as Row[])
-          .filter((r) => matchesShopText(String(r.name ?? ""), inventoryShopId))
+          .filter((r) => matchesShopText(String(r.name ?? ""), catalogShopId))
           .map((r) => String(r.id)),
       );
       if (ingredientIds.some((iid) => !validIngIds.has(iid))) {
@@ -180,7 +185,13 @@ export async function saveMenuRecipe(form: FormData): Promise<ActionState> {
     const originalYieldsMap: Record<string, number> = {
       ...((yieldsResult.data?.value ?? {}) as Record<string, number>),
     };
-    const originalRecipeYield = Number((existingMenu as Row).recipe_yield ?? originalYieldsMap[menuId] ?? 1);
+    const rawColYield = (existingMenu as Row).recipe_yield;
+    const originalRecipeYield = resolveEffectiveRecipeYield(
+      rawColYield === undefined || rawColYield === null ? null : Number(rawColYield),
+      originalYieldsMap[menuId],
+    );
+    // Preserve existing recipe_yield if omitted from form submission
+    const recipeYield = parsedYieldInput ?? originalRecipeYield;
 
     try {
       if (packIds.length) {

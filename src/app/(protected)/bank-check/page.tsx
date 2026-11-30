@@ -5,6 +5,7 @@ import { StatCard } from "@/components/stat-card";
 import { BankCheckList } from "@/components/bank-check-list";
 import { filterExpenses, filterSales } from "@/lib/analytics";
 import { buildBankCheck } from "@/lib/bank-check";
+import { fetchLocations, fetchTransferSettlements } from "@/lib/data/inventory-queries";
 import { fetchExpenses, fetchSaleSettings, fetchSales } from "@/lib/data/queries";
 import { formatBaht } from "@/lib/money";
 import { DAY_MS, bangkokDayKey, formatThaiLongDate, formatTime, fromBangkokDateInput, startOfBangkokDay } from "@/lib/time";
@@ -36,8 +37,18 @@ export default async function BankCheckPage({ searchParams }: { searchParams: Pr
   const nextKey = bangkokDayKey(dayEnd, dayStartHour);
   const isToday = dateKey === todayKey;
 
-  const [sales, expenses] = await Promise.all([fetchSales(dayStart, dayEnd), fetchExpenses(dayStart, dayEnd)]);
-  const check = buildBankCheck(filterSales(sales, dayStart, dayEnd), filterExpenses(expenses, dayStart, dayEnd));
+  const [sales, expenses, locationsData] = await Promise.all([
+    fetchSales(dayStart, dayEnd),
+    fetchExpenses(dayStart, dayEnd),
+    fetchLocations(),
+  ]);
+  const settlements = await fetchTransferSettlements(dayStart, dayEnd, locationsData.activeShopId);
+  const shopNames = new Map(locationsData.locations.map((l) => [l.shopId, l.name]));
+  const check = buildBankCheck(filterSales(sales, dayStart, dayEnd), filterExpenses(expenses, dayStart, dayEnd), {
+    activeShopId: locationsData.activeShopId,
+    settlements,
+    shopNames,
+  });
   const outstandingTotal = check.outstanding.reduce((s, o) => s + o.amount, 0);
 
   return (
@@ -103,7 +114,9 @@ export default async function BankCheckPage({ searchParams }: { searchParams: Pr
                   <strong className={`bank-line-amount ${l.direction}`}>{l.direction === "in" ? "+" : "−"}{formatBaht(l.amount)}</strong>
                   {l.source === "sale"
                     ? <ActionButton action={markSalePaidByTransfer} fields={{ id: l.sourceId }} label="เปลี่ยนเป็นเงินโอน" pendingLabel="กำลังเปลี่ยน…" confirmText={`เปลี่ยน ${l.label} เป็นเงินโอน?`} />
-                    : <ActionButton action={setExpensePaymentMethod} fields={{ id: l.sourceId, payment_method: "transfer" }} label="เปลี่ยนเป็นเงินโอน" pendingLabel="กำลังเปลี่ยน…" confirmText={`เปลี่ยน “${l.label}” เป็นเงินโอน?`} />}
+                    : l.source === "expense"
+                      ? <ActionButton action={setExpensePaymentMethod} fields={{ id: l.sourceId, payment_method: "transfer" }} label="เปลี่ยนเป็นเงินโอน" pendingLabel="กำลังเปลี่ยน…" confirmText={`เปลี่ยน “${l.label}” เป็นเงินโอน?`} />
+                      : <Link href="/transfers" className="link-button">ดูรายการโอน</Link>}
                 </span>
               </li>
             ))}

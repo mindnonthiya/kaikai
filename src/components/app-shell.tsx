@@ -25,6 +25,8 @@ export function AppShell({
   avatarUrl,
   activeShopId = DEFAULT_SHOP_ID,
   shops = [],
+  showStockNav = false,
+  showTransfersNav = false,
 }: {
   children: React.ReactNode;
   demoMode: boolean;
@@ -33,6 +35,8 @@ export function AppShell({
   avatarUrl?: string | null;
   activeShopId?: string;
   shops?: ShopSummary[];
+  showStockNav?: boolean;
+  showTransfersNav?: boolean;
 }) {
   const router = useRouter();
   const pathname = usePathname();
@@ -262,8 +266,10 @@ export function AppShell({
 
         <div className="mobile-drawer-label mobile-only">เมนูเพิ่มเติม</div>
         <nav className="side-nav" aria-label="เมนูหลัก">
-          {navItems.map(({ href, label, icon: Icon, inBottomBar, group }, idx) => {
-            const prevGroup = idx > 0 ? navItems[idx - 1]?.group : null;
+          {navItems
+            .filter((item) => (!item.requiresStock || showStockNav) && (!item.requiresTransfers || showTransfersNav))
+            .map(({ href, label, icon: Icon, inBottomBar, group }, idx, visible) => {
+            const prevGroup = idx > 0 ? visible[idx - 1]?.group : null;
             const showGroupHeader = Boolean(group && group !== prevGroup);
             return (
               <div key={href} className={inBottomBar ? "hide-in-mobile-drawer" : ""}>

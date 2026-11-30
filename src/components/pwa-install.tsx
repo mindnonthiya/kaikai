@@ -95,11 +95,29 @@ export function PwaServiceWorkerRegister() {
     window.addEventListener("appinstalled", handleAppInstalled);
 
     if ("serviceWorker" in navigator) {
-      navigator.serviceWorker
-        .register("/sw.js", { scope: "/" })
-        .catch(() => {
-          // Non-blocking in dev or restricted contexts
-        });
+      const isDevHost =
+        process.env.NODE_ENV !== "production" ||
+        window.location.hostname === "localhost" ||
+        window.location.hostname === "127.0.0.1";
+      if (isDevHost) {
+        // Prevent stale unhashed /_next/static/ dev chunks from causing React hydration mismatches
+        navigator.serviceWorker
+          .getRegistrations()
+          .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+          .catch(() => undefined);
+        if ("caches" in window) {
+          window.caches
+            .keys()
+            .then((keys) => Promise.all(keys.map((k) => window.caches.delete(k))))
+            .catch(() => undefined);
+        }
+      } else {
+        navigator.serviceWorker
+          .register("/sw.js", { scope: "/" })
+          .catch(() => {
+            // Non-blocking in dev or restricted contexts
+          });
+      }
     }
 
     return () => {

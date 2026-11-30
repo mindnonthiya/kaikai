@@ -30,7 +30,11 @@ export const createSupabaseServerClient = createClient;
  */
 export async function createSupabaseServiceClient() {
   const { url, key } = publicEnv();
-  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY ?? "").trim();
+  const serviceRoleKey = (
+    process.env.SUPABASE_SERVICE_ROLE_KEY ??
+    process.env.SUPABASE_SECRET_KEY ??
+    ""
+  ).trim();
   return createStatelessSupabaseClient(url, serviceRoleKey || key, {
     auth: {
       persistSession: false,

@@ -1166,6 +1166,27 @@ export async function createShopAction(form: FormData): Promise<ActionState> {
     // 5. Publish the new shop only after every dependent row is ready.
     await writeShopsRegistry(supabase, user.id, rawShops, [...rawShops, newShopEntry], nowIso);
 
+    // 5b. Dual-write to additive public.locations table (best-effort; ignored if migration not yet applied)
+    try {
+      await supabase.from("locations").upsert(
+        {
+          owner_id: user.id,
+          shop_id: newShopId,
+          name: shopName,
+          unit_label: unitLabel,
+          catalog_shop_id: newShopEntry.sharedIngredientsFromShopId || newShopId,
+          stock_tracking_enabled: false,
+          auto_deduct_on_sale: false,
+          allow_negative_sale_stock: true,
+          transfer_dispatch_policy: "warn",
+          updated_at: nowIso,
+        },
+        { onConflict: "owner_id,shop_id" },
+      );
+    } catch {
+      // Ignore gracefully if locations table is not yet created
+    }
+
     // 6. Switch active shop cookie to the newly created shop
     const cookieStore = await cookies();
     cookieStore.set(ACTIVE_SHOP_COOKIE, newShopId, {

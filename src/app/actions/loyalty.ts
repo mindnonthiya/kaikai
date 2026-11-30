@@ -925,7 +925,7 @@ export async function fetchLoyaltyAdminData(
           .select("id,points_delta,created_at")
           .eq("owner_id", user.id)
           .eq("shop_scope_id", shopId)
-          .eq("action", "qr_claim")
+          .in("action", ["qr_claim", "scan_claim"])
           .gte("created_at", sevenDaysAgoIso)
           .order("id")
           .range(from, to),
